@@ -1,0 +1,375 @@
+#include "control_lease_mutex.hpp"
+
+#include <algorithm>
+#include <utility>
+
+namespace edge_trt {
+
+ControlLeaseMutex::ControlLeaseMutex(Duration min_ttl, Duration max_ttl, ClockFn clock_fn)
+    : min_ttl_(min_ttl),
+      max_ttl_(max_ttl),
+      clock_fn_(clock_fn ? std::move(clock_fn) : ClockFn([]() { return Clock::now(); })) {}
+
+bool ControlLeaseMutex::constant_time_equals(const std::string& a,
+                                             const std::string& b) noexcept {
+    const std::size_t max_len = std::max(a.size(), b.size());
+    volatile unsigned char diff = static_cast<unsigned char>(a.size() != b.size());
+    for (std::size_t i = 0; i < max_len; ++i) {
+        const unsigned char ca = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0U;
+        const unsigned char cb = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0U;
+        diff = static_cast<unsigned char>(diff | static_cast<unsigned char>(ca ^ cb));
+    }
+    return diff == 0U;
+}
+
+void ControlLeaseMutex::expire_if_needed_locked(TimePoint now) noexcept {
+    if (has_holder_ && now >= expires_at_) {
+        has_holder_ = false;
+        holder_id_.clear();
+        holder_priority_ = ControlPriority::AutonomousPolicy;
+        expires_at_ = TimePoint{};
+        ++total_expirations_;
+    }
+}
+
+const ControlLeaseMutex::ClientCredential* ControlLeaseMutex::authenticate_locked(
+    const std::string& client_id, const std::string& auth_token) noexcept {
+    const auto it = clients_.find(client_id);
+    if (it == clients_.end() || !constant_time_equals(it->second.auth_token, auth_token)) {
+        ++total_auth_rejections_;
+        return nullptr;
+    }
+    return &it->second;
+}
+
+bool ControlLeaseMutex::register_client(const std::string& client_id,
+                                        const std::string& auth_token,
+                                        ControlPriority priority) {
+    if (client_id.empty() || auth_token.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    clients_[client_id] = ClientCredential{auth_token, priority};
+    return true;
+}
+
+bool ControlLeaseMutex::revoke_client(const std::string& client_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto erased = clients_.erase(client_id);
+    if (erased == 0) {
+        return false;
+    }
+    if (has_holder_ && holder_id_ == client_id) {
+        has_holder_ = false;
+        holder_id_.clear();
+        holder_priority_ = ControlPriority::AutonomousPolicy;
+        expires_at_ = TimePoint{};
+        ++current_epoch_;
+    }
+    return true;
+}
+
+LeaseResult ControlLeaseMutex::acquire(const std::string& client_id,
+                                       const std::string& auth_token,
+                                       Duration ttl) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const TimePoint now = clock_fn_();
+    expire_if_needed_locked(now);
+
+    const ClientCredential* cred = authenticate_locked(client_id, auth_token);
+    if (cred == nullptr) {
+        return LeaseResult{
+            LeaseStatus::DeniedUnauthorized,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    if (ttl < min_ttl_ || ttl > max_ttl_) {
+        return LeaseResult{
+            LeaseStatus::DeniedInvalidTtl,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    // Case 1: No active holder -> grant fresh lease with new fencing epoch.
+    if (!has_holder_) {
+        has_holder_ = true;
+        holder_id_ = client_id;
+        holder_priority_ = cred->priority;
+        expires_at_ = now + ttl;
+        ++current_epoch_;
+        ++total_acquisitions_;
+        return LeaseResult{
+            LeaseStatus::Acquired,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    // Case 2: Caller already holds the active lease -> renew in-place.
+    if (holder_id_ == client_id) {
+        holder_priority_ = cred->priority;
+        expires_at_ = now + ttl;
+        ++total_renewals_;
+        return LeaseResult{
+            LeaseStatus::Renewed,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    // Case 3: Another client holds the lease -> allow strict priority preemption.
+    if (static_cast<std::uint8_t>(cred->priority) >
+        static_cast<std::uint8_t>(holder_priority_)) {
+        holder_id_ = client_id;
+        holder_priority_ = cred->priority;
+        expires_at_ = now + ttl;
+        ++current_epoch_;
+        ++total_preemptions_;
+        ++total_acquisitions_;
+        return LeaseResult{
+            LeaseStatus::Preempted,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    // Case 4: Held by equal or higher priority client -> deny.
+    return LeaseResult{
+        LeaseStatus::DeniedBusy,
+        current_epoch_,
+        holder_id_,
+        holder_priority_,
+        expires_at_,
+    };
+}
+
+LeaseResult ControlLeaseMutex::renew(const std::string& client_id,
+                                     const std::string& auth_token,
+                                     std::uint64_t expected_epoch,
+                                     Duration ttl) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const TimePoint now = clock_fn_();
+    expire_if_needed_locked(now);
+
+    const ClientCredential* cred = authenticate_locked(client_id, auth_token);
+    if (cred == nullptr) {
+        return LeaseResult{
+            LeaseStatus::DeniedUnauthorized,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    if (ttl < min_ttl_ || ttl > max_ttl_) {
+        return LeaseResult{
+            LeaseStatus::DeniedInvalidTtl,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    if (!has_holder_) {
+        return LeaseResult{
+            LeaseStatus::Expired,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    if (holder_id_ != client_id) {
+        return LeaseResult{
+            LeaseStatus::DeniedNotHolder,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    if (expected_epoch != current_epoch_) {
+        ++total_stale_epoch_rejections_;
+        return LeaseResult{
+            LeaseStatus::DeniedStaleEpoch,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    expires_at_ = now + ttl;
+    ++total_renewals_;
+    return LeaseResult{
+        LeaseStatus::Renewed,
+        current_epoch_,
+        holder_id_,
+        holder_priority_,
+        expires_at_,
+    };
+}
+
+LeaseResult ControlLeaseMutex::authorize_command(const std::string& client_id,
+                                                 const std::string& auth_token,
+                                                 std::uint64_t fencing_epoch) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const TimePoint now = clock_fn_();
+    expire_if_needed_locked(now);
+
+    const ClientCredential* cred = authenticate_locked(client_id, auth_token);
+    if (cred == nullptr) {
+        return LeaseResult{
+            LeaseStatus::DeniedUnauthorized,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    if (!has_holder_) {
+        return LeaseResult{
+            LeaseStatus::Expired,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    if (holder_id_ != client_id) {
+        return LeaseResult{
+            LeaseStatus::DeniedNotHolder,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    if (fencing_epoch != current_epoch_) {
+        ++total_stale_epoch_rejections_;
+        return LeaseResult{
+            LeaseStatus::DeniedStaleEpoch,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    ++total_commands_authorized_;
+    return LeaseResult{
+        LeaseStatus::Acquired,
+        current_epoch_,
+        holder_id_,
+        holder_priority_,
+        expires_at_,
+    };
+}
+
+LeaseResult ControlLeaseMutex::release(const std::string& client_id,
+                                       const std::string& auth_token,
+                                       std::uint64_t expected_epoch) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const TimePoint now = clock_fn_();
+    expire_if_needed_locked(now);
+
+    const ClientCredential* cred = authenticate_locked(client_id, auth_token);
+    if (cred == nullptr) {
+        return LeaseResult{
+            LeaseStatus::DeniedUnauthorized,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    if (!has_holder_) {
+        return LeaseResult{
+            LeaseStatus::Expired,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    if (holder_id_ != client_id) {
+        return LeaseResult{
+            LeaseStatus::DeniedNotHolder,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    if (expected_epoch != current_epoch_) {
+        ++total_stale_epoch_rejections_;
+        return LeaseResult{
+            LeaseStatus::DeniedStaleEpoch,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    has_holder_ = false;
+    holder_id_.clear();
+    holder_priority_ = ControlPriority::AutonomousPolicy;
+    expires_at_ = TimePoint{};
+    return LeaseResult{
+        LeaseStatus::Released,
+        current_epoch_,
+        holder_id_,
+        holder_priority_,
+        expires_at_,
+    };
+}
+
+LeaseMetricsSnapshot ControlLeaseMutex::snapshot() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const TimePoint now = clock_fn_();
+
+    LeaseMetricsSnapshot snap{};
+    const bool active = has_holder_ && (now < expires_at_);
+    snap.has_active_holder = active;
+    if (active) {
+        snap.active_holder_id = holder_id_;
+        snap.active_priority = holder_priority_;
+        snap.remaining_ttl_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(expires_at_ - now).count();
+    }
+    snap.current_epoch = current_epoch_;
+    snap.total_acquisitions = total_acquisitions_;
+    snap.total_renewals = total_renewals_;
+    snap.total_preemptions = total_preemptions_;
+    snap.total_expirations = total_expirations_;
+    snap.total_auth_rejections = total_auth_rejections_;
+    snap.total_stale_epoch_rejections = total_stale_epoch_rejections_;
+    snap.total_commands_authorized = total_commands_authorized_;
+    return snap;
+}
+
+}  // namespace edge_trt
