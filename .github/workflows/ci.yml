@@ -1,0 +1,30 @@
+name: C++17 CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-test-bench:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print compiler & CPU info
+        run: |
+          g++ --version
+          lscpu | grep -E "Model name|CPU\(s\):" || true
+
+      - name: Build with strict warnings (-Werror)
+        run: |
+          make CXX=g++ CXXFLAGS="-std=c++17 -O3 -Wall -Wextra -Wpedantic -Werror -pthread" all
+
+      - name: Run unit & concurrency stress tests
+        run: make test
+
+      - name: Run systems benchmarks
+        run: make bench
