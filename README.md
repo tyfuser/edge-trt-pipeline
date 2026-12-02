@@ -1,12 +1,24 @@
+<div align="center">
+
 # edge-trt-pipeline
+
+**Deterministic, lock-free C++17 real-time edge inference & teleoperation control runtime for embodied AI robotics.**
 
 [![C++17 CI](https://github.com/tyfuser/edge-trt-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/tyfuser/edge-trt-pipeline/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Standard](https://img.shields.io/badge/C%2B%2B-17-00599C.svg)](https://isocpp.org/)
 
-**Deterministic, lock-free C++17 real-time edge inference & teleoperation control runtime for embodied AI robotics.**
+[Why This Exists](#why-this-exists-in-plain-english) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart)
 
-Designed for low-jitter cloud-edge robotic systems (e.g., Jetson Orin + TensorRT / ONNX Runtime + multi-operator teleoperation), `edge-trt-pipeline` eliminates mutex contention and heap allocations from the real-time hot path while enforcing strict single-authority control fencing across concurrent operators and autonomous policies.
+</div>
+
+---
+
+## Why This Exists (In Plain English / 一句话看懂)
+
+When a robot runs a 60–120 FPS camera + neural network perception + motor control loop on an edge computer (like Jetson Orin), two classic systems bugs crash real robots:
+1. **Lock & Queue Latency Spikes:** Passing camera frames through a `std::mutex` queue or letting old frames pile up causes 200+ ms control lag (the robot acts on stale video!). **`edge-trt-pipeline`** passes pre-allocated zero-copy frames over a **lock-free SPSC ring buffer** (**318.3 M ops/s**, **79× lower p99 latency** than `std::mutex`) and drops stale frames immediately (`DropOldest`, **9.5× lower p99** under overload).
+2. **Multi-Operator Command Races:** When both an autonomous VLA policy and a human teleoperator send commands at the same time, conflicting instructions can damage hardware. **`ControlLeaseMutex`** enforces single-authority TTL leases with priority preemption (`SafetyEStop > LocalTeleop > CloudVLA`) at **33.8 M checks/sec**.
 
 ---
 
@@ -72,7 +84,7 @@ Measured on **Apple M4 (10-core ARM64)**, **Apple Clang 21.0.0**, compiled with 
 
 - **Throughput**: **33.76 M auth/sec** (**29.6 ns/op**)
 
-### 3. 3-Stage Real-Time `AsyncPipeline` (Capture → TensorRT/ONNX → Control)
+### 3. 3-Stage Real-Time `AsyncPipeline` (Capture → Simulated 2 ms / 12 ms TRT Backend → Control)
 
 | Scenario | Effective FPS | Drop Rate | Inference p50 (µs) | E2E p50 (µs) | E2E p95 (µs) | E2E p99 (µs) | E2E p99.9 (µs) |
 |---|---:|---:|---:|---:|---:|---:|---:|
