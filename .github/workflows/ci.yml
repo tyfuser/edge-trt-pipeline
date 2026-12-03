@@ -28,3 +28,12 @@ jobs:
 
       - name: Run systems benchmarks
         run: make bench
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & test with ASan + UBSan
+        run: |
+          make clean
+          make CXX=g++ CXXFLAGS="-std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wpedantic -Werror -pthread" test

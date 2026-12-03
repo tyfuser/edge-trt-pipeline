@@ -8,17 +8,21 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Standard](https://img.shields.io/badge/C%2B%2B-17-00599C.svg)](https://isocpp.org/)
 
-[Why This Exists](#why-this-exists-in-plain-english) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart)
+[Overview](#overview) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart)
 
 </div>
 
+<p align="center">
+  <img src="docs/latency_chart.png" width="96%" alt="Lock-Free SPSC vs std::mutex p99 handoff latency and 3-stage pipeline DropOldest vs DropNewest backpressure" />
+</p>
+
 ---
 
-## Why This Exists (In Plain English / 一句话看懂)
+## Overview
 
-When a robot runs a 60–120 FPS camera + neural network perception + motor control loop on an edge computer (like Jetson Orin), two classic systems bugs crash real robots:
-1. **Lock & Queue Latency Spikes:** Passing camera frames through a `std::mutex` queue or letting old frames pile up causes 200+ ms control lag (the robot acts on stale video!). **`edge-trt-pipeline`** passes pre-allocated zero-copy frames over a **lock-free SPSC ring buffer** (**318.3 M ops/s**, **79× lower p99 latency** than `std::mutex`) and drops stale frames immediately (`DropOldest`, **9.5× lower p99** under overload).
-2. **Multi-Operator Command Races:** When both an autonomous VLA policy and a human teleoperator send commands at the same time, conflicting instructions can damage hardware. **`ControlLeaseMutex`** enforces single-authority TTL leases with priority preemption (`SafetyEStop > LocalTeleop > CloudVLA`) at **33.8 M checks/sec**.
+`edge-trt-pipeline` is a zero-dependency C++17 real-time concurrency & control runtime built to isolate two core failure modes in 60–120 FPS edge robotics pipelines:
+1. **Queue & Lock Jitter:** Replaces `std::mutex` queues with cache-line-aligned (`alignas(128)` on ARM64 / `alignas(64)` on x86_64) lock-free SPSC rings (**318.3 M ops/s**, **79× lower p99**) and `DropOldest` backpressure (**9.5× lower p99** under simulated 12 ms inference overload).
+2. **Multi-Operator Command Races:** `ControlLeaseMutex` enforces constant-time token auth, monotonic TTL leases, priority preemption (`SafetyEStop > LocalTeleop > CloudVLA`), and 64-bit fencing epochs at **33.8 M auth/sec**. *(Note: inference pacing uses a configurable `MockTensorRTBackend` so the runtime builds and benchmarks deterministically on any C++17 host without GPU drivers.)*
 
 ---
 

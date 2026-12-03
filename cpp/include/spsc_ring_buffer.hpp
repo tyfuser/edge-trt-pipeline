@@ -8,8 +8,12 @@
 
 namespace edge_trt {
 
-/// Hardware destructive interference size (64B on x86_64 and Apple/ARM64 L1/L2).
+/// Hardware destructive interference size (128B on Apple Silicon / ARM64, 64B on x86_64).
+#if defined(__APPLE__) || defined(__aarch64__)
+inline constexpr std::size_t kCacheLineSize = 128;
+#else
 inline constexpr std::size_t kCacheLineSize = 64;
+#endif
 
 /**
  * @brief Cache-line-aligned, wait-free / lock-free Single-Producer Single-Consumer
@@ -104,9 +108,9 @@ public:
      *        Safe to call from either thread for telemetry/monitoring.
      */
     std::size_t size_approx() const noexcept {
-        const std::size_t w = producer_.write_idx.load(std::memory_order_acquire);
         const std::size_t r = consumer_.read_idx.load(std::memory_order_acquire);
-        return w - r;
+        const std::size_t w = producer_.write_idx.load(std::memory_order_acquire);
+        return (w >= r) ? (w - r) : 0;
     }
 
     bool empty_approx() const noexcept {
