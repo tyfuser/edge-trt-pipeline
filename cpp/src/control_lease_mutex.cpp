@@ -48,15 +48,14 @@ void ControlLeaseMutex::publish_state_locked() noexcept {
     const std::uint8_t priority = static_cast<std::uint8_t>(holder_priority_);
 
     const std::uint64_t s = pub_seq_.load(std::memory_order_relaxed);
-    pub_seq_.store(s + 1, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
+    pub_seq_.store(s + 1, std::memory_order_release);
 
-    pub_epoch_.store(current_epoch_, std::memory_order_relaxed);
-    pub_holder_hash_.store(holder_hash, std::memory_order_relaxed);
-    pub_deadline_ns_.store(deadline_ns, std::memory_order_relaxed);
-    pub_priority_.store(priority, std::memory_order_relaxed);
-    pub_estop_latched_.store(estop, std::memory_order_relaxed);
-    pub_active_.store(has_holder_, std::memory_order_relaxed);
+    pub_epoch_.store(current_epoch_, std::memory_order_release);
+    pub_holder_hash_.store(holder_hash, std::memory_order_release);
+    pub_deadline_ns_.store(deadline_ns, std::memory_order_release);
+    pub_priority_.store(priority, std::memory_order_release);
+    pub_estop_latched_.store(estop, std::memory_order_release);
+    pub_active_.store(has_holder_, std::memory_order_release);
 
     pub_seq_.store(s + 2, std::memory_order_release);
 }
@@ -68,14 +67,13 @@ PublishedLeaseState ControlLeaseMutex::published_state() const noexcept {
         if ((s1 & 1ULL) != 0ULL) {
             continue;
         }
-        out.epoch = pub_epoch_.load(std::memory_order_relaxed);
-        out.holder_hash = pub_holder_hash_.load(std::memory_order_relaxed);
-        out.deadline_ns = pub_deadline_ns_.load(std::memory_order_relaxed);
-        out.priority = pub_priority_.load(std::memory_order_relaxed);
-        out.estop_latched = pub_estop_latched_.load(std::memory_order_relaxed);
-        out.active = pub_active_.load(std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_acquire);
-        const std::uint64_t s2 = pub_seq_.load(std::memory_order_relaxed);
+        out.epoch = pub_epoch_.load(std::memory_order_acquire);
+        out.holder_hash = pub_holder_hash_.load(std::memory_order_acquire);
+        out.deadline_ns = pub_deadline_ns_.load(std::memory_order_acquire);
+        out.priority = pub_priority_.load(std::memory_order_acquire);
+        out.estop_latched = pub_estop_latched_.load(std::memory_order_acquire);
+        out.active = pub_active_.load(std::memory_order_acquire);
+        const std::uint64_t s2 = pub_seq_.load(std::memory_order_acquire);
         if (s1 == s2) {
             return out;
         }
