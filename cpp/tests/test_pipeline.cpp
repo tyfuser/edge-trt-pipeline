@@ -4,10 +4,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -630,6 +632,100 @@ void test_pipeline_watchdog_fail_safe() {
               << m.watchdog_trips << ")\n";
 }
 
+void test_pipeline_action_space_failsafe_modes() {
+    class ConstantActionBackend final : public IInferenceBackend {
+    public:
+        explicit ConstantActionBackend(float target_val) : target_val_(target_val) {}
+        bool infer(const FrameSlot&,
+                   std::array<float, 16>& action_out,
+                   std::size_t& action_dim) override {
+            action_out.fill(0.0f);
+            for (std::size_t i = 0; i < 4; ++i) {
+                action_out[i] = target_val_;
+            }
+            action_dim = 4;
+            return true;
+        }
+
+    private:
+        float target_val_;
+    };
+
+    auto backend = std::make_shared<ConstantActionBackend>(0.8f);
+
+    auto run_mode = [&](ActionSpaceMode mode, std::vector<float>& fault_samples) {
+        ControlLeaseMutex lease(std::chrono::milliseconds{50}, std::chrono::milliseconds{10000});
+        EXPECT_TRUE(lease.register_client("op", "tok_op", ControlPriority::LocalTeleop));
+        EXPECT_TRUE(lease.register_client("estop", "tok_estop", ControlPriority::SafetyEStop));
+        auto acq = lease.acquire("op", "tok_op", std::chrono::milliseconds{5000});
+        EXPECT_EQ(acq.status, LeaseStatus::Acquired);
+
+        PipelineConfig cfg{};
+        cfg.target_fps = 200.0;
+        cfg.pool_size = 8;
+        cfg.input_elements = 64;
+        cfg.backpressure = BackpressurePolicy::DropOldest;
+        cfg.max_frames = 40;
+        cfg.simulated_control_us = 10;
+        cfg.control_watchdog_ms = 0;
+        cfg.action_space_mode = mode;
+        cfg.position_damping_factor = 0.95f;
+
+        std::atomic<std::uint64_t> auth_seen{0};
+        std::atomic<bool> estop_triggered{false};
+        std::mutex samples_mu;
+
+        AsyncPipeline pipeline(
+            cfg, backend,
+            [&](const FrameSlot& slot) {
+                if (slot.authorized) {
+                    const auto n = auth_seen.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (n == 5 && !estop_triggered.exchange(true, std::memory_order_acq_rel)) {
+                        lease.acquire("estop", "tok_estop", std::chrono::milliseconds{200});
+                    }
+                } else {
+                    std::lock_guard<std::mutex> lk(samples_mu);
+                    fault_samples.push_back(slot.action_output[0]);
+                }
+            },
+            &lease, LeaseToken{"op", "tok_op", acq.fencing_epoch});
+
+        // Also exercise concurrent seqlock set_lease_token() updates while running.
+        EXPECT_TRUE(pipeline.start());
+        for (int i = 0; i < 4; ++i) {
+            pipeline.set_lease_token(LeaseToken{"op", "tok_op", acq.fencing_epoch});
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        pipeline.wait_until_complete();
+        EXPECT_EQ(pipeline.available_free_slots(), cfg.pool_size);
+        EXPECT_TRUE(auth_seen.load() >= 5);
+    };
+
+    // 1. TorqueZero mode: every post-E-Stop frame must be strictly 0.0f.
+    std::vector<float> torque_faults;
+    run_mode(ActionSpaceMode::TorqueZero, torque_faults);
+    EXPECT_TRUE(torque_faults.size() >= 3);
+    for (float v : torque_faults) {
+        EXPECT_EQ(v, 0.0f);
+    }
+
+    // 2. PositionDampedHold mode: post-E-Stop frames must damp smoothly (0.8 * 0.95^k)
+    //    instead of slamming position targets to 0.0f.
+    std::vector<float> pos_faults;
+    run_mode(ActionSpaceMode::PositionDampedHold, pos_faults);
+    EXPECT_TRUE(pos_faults.size() >= 3);
+    EXPECT_TRUE(std::fabs(pos_faults[0] - (0.8f * 0.95f)) < 1e-4f);
+    EXPECT_TRUE(std::fabs(pos_faults[1] - (0.8f * 0.95f * 0.95f)) < 1e-4f);
+    for (std::size_t i = 1; i < pos_faults.size(); ++i) {
+        EXPECT_TRUE(pos_faults[i] > 0.0f);
+        EXPECT_TRUE(pos_faults[i] < pos_faults[i - 1]);
+    }
+
+    std::cout << "[PASS] test_pipeline_action_space_failsafe_modes (torque_samples="
+              << torque_faults.size() << ", damped_samples=" << pos_faults.size()
+              << ", first_damped=" << pos_faults[0] << ")\n";
+}
+
 }  // namespace
 
 int main() {
@@ -644,6 +740,7 @@ int main() {
     test_pipeline_drop_oldest_backpressure();
     test_pipeline_lease_authorization_and_estop();
     test_pipeline_watchdog_fail_safe();
+    test_pipeline_action_space_failsafe_modes();
 
     if (g_failures == 0) {
         std::cout << "=== ALL TESTS PASSED ===\n";

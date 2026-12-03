@@ -180,30 +180,46 @@ void run_lease_bench() {
     const double mops = (static_cast<double>(ok_count) / sec) / 1e6;
     const double ns_op = (sec * 1e9) / static_cast<double>(ok_count);
 
-    // Wait-free seqlock authorize_fast() benchmark (used on AsyncPipeline::control_loop hot path).
+    // Wait-free seqlock authorize_fast() benchmark (used on AsyncPipeline::control_loop hot path)
+    // with realistic background writer renew() contention and live steady_clock reads inside loop.
     constexpr std::uint64_t kFastOps = 2000000;
     const std::uint64_t client_hash = ControlLeaseMutex::hash_client_id("teleop_primary");
-    const std::uint64_t now_ns = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            SteadyClock::now().time_since_epoch())
-            .count());
+    std::atomic<bool> stop_renewer{false};
+    std::atomic<std::uint64_t> bg_renewals{0};
+    std::thread renewer([&]() {
+        while (!stop_renewer.load(std::memory_order_acquire)) {
+            lease.renew("teleop_primary", "tok_0xdeadbeef", acq.fencing_epoch,
+                        std::chrono::milliseconds{10000});
+            bg_renewals.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    });
+
     const auto f0 = SteadyClock::now();
     std::uint64_t fast_ok = 0;
     for (std::uint64_t i = 0; i < kFastOps; ++i) {
+        const std::uint64_t now_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                SteadyClock::now().time_since_epoch())
+                .count());
         if (lease.authorize_fast(client_hash, acq.fencing_epoch, now_ns) == LeaseStatus::Acquired) {
             ++fast_ok;
         }
     }
     const auto f1 = SteadyClock::now();
+    stop_renewer.store(true, std::memory_order_release);
+    renewer.join();
+
     const double fsec = std::chrono::duration<double>(f1 - f0).count();
     const double fmops = (static_cast<double>(fast_ok) / fsec) / 1e6;
     const double fns_op = (fsec * 1e9) / static_cast<double>(fast_ok);
 
     std::cout << "\n[2] ControlLeaseMutex Command Authorization\n";
-    std::cout << "  - Cold/Full authorize_command() (mutex + token) : " << std::fixed
+    std::cout << "  - Cold/Full authorize_command() (mutex + token)             : " << std::fixed
               << std::setprecision(2) << mops << " M auth/sec (" << std::setprecision(1)
               << ns_op << " ns/op)\n";
-    std::cout << "  - Hot-Path authorize_fast()     (seqlock, 0-lock): " << std::fixed
+    std::cout << "  - Hot-Path authorize_fast()     (seqlock + live clock + "
+              << bg_renewals.load() << " bg renews): " << std::fixed
               << std::setprecision(2) << fmops << " M auth/sec (" << std::setprecision(1)
               << fns_op << " ns/op)\n";
 }

@@ -11,7 +11,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace edge_trt {
@@ -21,6 +23,13 @@ enum class BackpressurePolicy : std::uint8_t {
     DropOldest = 0,
     /// FIFO execution; Capture drops incoming frames only when the SPSC ring is full.
     DropNewest = 1
+};
+
+enum class ActionSpaceMode : std::uint8_t {
+    /// Torque / velocity command space: zero all actuator outputs (0.0 N*m / 0.0 rad/s) on fault.
+    TorqueZero = 0,
+    /// Joint-position command space: damp/hold last authorized target instead of slamming to 0.0 rad.
+    PositionDampedHold = 1
 };
 
 struct LatencySummary {
@@ -73,8 +82,12 @@ struct PipelineConfig {
     BackpressurePolicy backpressure{BackpressurePolicy::DropOldest};
     std::uint64_t max_frames{0};  // 0 = run until stop()
     std::uint32_t simulated_control_us{50};
-    /// Control-loop watchdog timeout in ms (0 = disabled). Emits zeroed fail-safe command on stall.
+    /// Control-loop watchdog timeout in ms (0 = disabled). Emits fail-safe command on stall.
     std::uint32_t control_watchdog_ms{50};
+    /// Actuator command space fail-safe policy on E-Stop, lease denial, or watchdog trip.
+    ActionSpaceMode action_space_mode{ActionSpaceMode::TorqueZero};
+    /// Per-tick damping factor in (0, 1] used when action_space_mode == PositionDampedHold.
+    float position_damping_factor{0.95f};
 };
 
 struct PipelineMetrics {
@@ -162,6 +175,7 @@ private:
     void infer_loop();
     void control_loop();
     void reclaim_returned_slots_capture_only() noexcept;
+    std::pair<std::uint64_t, std::uint64_t> read_lease_token_fast() const noexcept;
     static void precise_wait_until(FrameSlot::TimePoint target) noexcept;
     static std::int64_t steady_now_ns() noexcept;
 
@@ -170,6 +184,10 @@ private:
     ControlCallback control_cb_;
 
     ControlLeaseMutex* lease_mutex_{nullptr};
+    // Small C++17 / TSan-clean seqlock guaranteeing consistent (client_hash, epoch) pairs
+    // on control_loop() with zero locks and zero torn reads.
+    mutable std::mutex lease_token_mu_;
+    alignas(64) std::atomic<std::uint64_t> lease_token_seq_{0};
     std::atomic<std::uint64_t> lease_client_hash_{0};
     std::atomic<std::uint64_t> lease_epoch_{0};
 

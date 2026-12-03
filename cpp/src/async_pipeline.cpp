@@ -241,9 +241,28 @@ AsyncPipeline::~AsyncPipeline() {
 }
 
 void AsyncPipeline::set_lease_token(LeaseToken token) {
+    std::lock_guard<std::mutex> lock(lease_token_mu_);
+    const std::uint64_t s = lease_token_seq_.load(std::memory_order_relaxed);
+    lease_token_seq_.store(s + 1, std::memory_order_release);
     lease_client_hash_.store(
         ControlLeaseMutex::hash_client_id(token.client_id), std::memory_order_release);
     lease_epoch_.store(token.fencing_epoch, std::memory_order_release);
+    lease_token_seq_.store(s + 2, std::memory_order_release);
+}
+
+std::pair<std::uint64_t, std::uint64_t> AsyncPipeline::read_lease_token_fast() const noexcept {
+    for (;;) {
+        const std::uint64_t s1 = lease_token_seq_.load(std::memory_order_acquire);
+        if ((s1 & 1ULL) != 0ULL) {
+            continue;
+        }
+        const std::uint64_t client_hash = lease_client_hash_.load(std::memory_order_acquire);
+        const std::uint64_t epoch = lease_epoch_.load(std::memory_order_acquire);
+        const std::uint64_t s2 = lease_token_seq_.load(std::memory_order_acquire);
+        if (s1 == s2) {
+            return {client_hash, epoch};
+        }
+    }
 }
 
 void AsyncPipeline::precise_wait_until(FrameSlot::TimePoint target) noexcept {
@@ -518,6 +537,20 @@ void AsyncPipeline::control_loop() {
     auto last_frame_ts = FrameSlot::Clock::now();
     std::uint64_t last_seq = 0;
     std::size_t last_action_dim = 8;
+    std::array<float, 16> last_safe_action{};
+    bool has_safe_action = false;
+    const float damping = std::clamp(config_.position_damping_factor, 0.0f, 1.0f);
+
+    auto apply_failsafe_action = [&](std::array<float, 16>& out, std::size_t dim) noexcept {
+        out.fill(0.0f);
+        if (config_.action_space_mode == ActionSpaceMode::PositionDampedHold && has_safe_action) {
+            const std::size_t n = std::min(dim, out.size());
+            for (std::size_t i = 0; i < n; ++i) {
+                last_safe_action[i] *= damping;
+                out[i] = last_safe_action[i];
+            }
+        }
+    };
 
     while (true) {
         std::uint32_t slot_id = 0;
@@ -529,7 +562,7 @@ void AsyncPipeline::control_loop() {
                 const auto now = FrameSlot::Clock::now();
                 if (now - last_frame_ts >= watchdog_period) {
                     watchdog_slot.frame_seq = last_seq;
-                    watchdog_slot.action_output.fill(0.0f);
+                    apply_failsafe_action(watchdog_slot.action_output, last_action_dim);
                     watchdog_slot.action_dim = last_action_dim;
                     watchdog_slot.authorized = false;
                     watchdog_slot.estop_active =
@@ -564,10 +597,7 @@ void AsyncPipeline::control_loop() {
         bool authorized = true;
         bool estop_active = false;
         if (lease_mutex_ != nullptr) {
-            const std::uint64_t client_hash =
-                lease_client_hash_.load(std::memory_order_acquire);
-            const std::uint64_t expected_epoch =
-                lease_epoch_.load(std::memory_order_acquire);
+            const auto [client_hash, expected_epoch] = read_lease_token_fast();
             const std::uint64_t now_ns = static_cast<std::uint64_t>(std::max<std::int64_t>(
                 0, std::chrono::duration_cast<std::chrono::nanoseconds>(
                        ctrl_start.time_since_epoch())
@@ -585,16 +615,18 @@ void AsyncPipeline::control_loop() {
         slot.watchdog_triggered = false;
 
         if (!authorized) {
-            // Fail-safe: explicitly zero actuator output and ALWAYS dispatch to control_cb_
-            // so physical actuators receive an explicit zero/damping command rather than
-            // holding their last nonzero torque.
-            slot.action_output.fill(0.0f);
+            // Command-space-aware fail-safe: in TorqueZero mode explicitly zero actuator output;
+            // in PositionDampedHold mode smoothly damp/hold last authorized joint target instead
+            // of slamming position-controlled actuators to 0.0 rad. Always dispatch to control_cb_.
+            apply_failsafe_action(slot.action_output, last_action_dim);
             unauthorized_drops_.fetch_add(1, std::memory_order_relaxed);
             if (control_cb_) {
                 control_cb_(slot);
             }
             slot.control_end_ts = FrameSlot::Clock::now();
         } else {
+            last_safe_action = slot.action_output;
+            has_safe_action = true;
             if (control_cb_) {
                 control_cb_(slot);
             }
