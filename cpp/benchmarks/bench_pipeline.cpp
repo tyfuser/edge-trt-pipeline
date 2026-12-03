@@ -3,10 +3,10 @@
 #include "spsc_ring_buffer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <deque>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -20,34 +20,43 @@ namespace {
 using namespace edge_trt;
 using SteadyClock = std::chrono::steady_clock;
 
-template <typename T>
-class MutexQueue {
+/// Pre-allocated fixed-capacity mutex ring buffer (zero heap allocations per push/pop)
+/// for a strictly apples-to-apples 2-thread producer/consumer comparison against SPSC.
+template <typename T, std::size_t Capacity>
+class MutexRingBuffer {
+    static_assert((Capacity & (Capacity - 1)) == 0, "Capacity must be a power of 2");
+
 public:
-    explicit MutexQueue(std::size_t capacity) : capacity_(capacity) {}
+    static constexpr std::size_t kMask = Capacity - 1;
 
     bool try_push(const T& item) {
         std::lock_guard<std::mutex> lock(mu_);
-        if (q_.size() >= capacity_) {
+        if (count_ == Capacity) {
             return false;
         }
-        q_.push_back(item);
+        buf_[tail_ & kMask] = item;
+        ++tail_;
+        ++count_;
         return true;
     }
 
     bool try_pop(T& out) {
         std::lock_guard<std::mutex> lock(mu_);
-        if (q_.empty()) {
+        if (count_ == 0) {
             return false;
         }
-        out = q_.front();
-        q_.pop_front();
+        out = buf_[head_ & kMask];
+        ++head_;
+        --count_;
         return true;
     }
 
 private:
-    std::size_t capacity_;
     std::mutex mu_;
-    std::deque<T> q_;
+    std::size_t head_{0};
+    std::size_t tail_{0};
+    std::size_t count_{0};
+    std::array<T, Capacity> buf_{};
 };
 
 struct QueueBenchResult {
@@ -171,9 +180,32 @@ void run_lease_bench() {
     const double mops = (static_cast<double>(ok_count) / sec) / 1e6;
     const double ns_op = (sec * 1e9) / static_cast<double>(ok_count);
 
-    std::cout << "\n[2] ControlLeaseMutex Hot-Path Command Authorization (" << kOps << " calls)\n";
-    std::cout << "  - Throughput : " << std::fixed << std::setprecision(2) << mops
-              << " M auth/sec (" << std::setprecision(1) << ns_op << " ns/op)\n";
+    // Wait-free seqlock authorize_fast() benchmark (used on AsyncPipeline::control_loop hot path).
+    constexpr std::uint64_t kFastOps = 2000000;
+    const std::uint64_t client_hash = ControlLeaseMutex::hash_client_id("teleop_primary");
+    const std::uint64_t now_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            SteadyClock::now().time_since_epoch())
+            .count());
+    const auto f0 = SteadyClock::now();
+    std::uint64_t fast_ok = 0;
+    for (std::uint64_t i = 0; i < kFastOps; ++i) {
+        if (lease.authorize_fast(client_hash, acq.fencing_epoch, now_ns) == LeaseStatus::Acquired) {
+            ++fast_ok;
+        }
+    }
+    const auto f1 = SteadyClock::now();
+    const double fsec = std::chrono::duration<double>(f1 - f0).count();
+    const double fmops = (static_cast<double>(fast_ok) / fsec) / 1e6;
+    const double fns_op = (fsec * 1e9) / static_cast<double>(fast_ok);
+
+    std::cout << "\n[2] ControlLeaseMutex Command Authorization\n";
+    std::cout << "  - Cold/Full authorize_command() (mutex + token) : " << std::fixed
+              << std::setprecision(2) << mops << " M auth/sec (" << std::setprecision(1)
+              << ns_op << " ns/op)\n";
+    std::cout << "  - Hot-Path authorize_fast()     (seqlock, 0-lock): " << std::fixed
+              << std::setprecision(2) << fmops << " M auth/sec (" << std::setprecision(1)
+              << fns_op << " ns/op)\n";
 }
 
 void run_pipeline_scenario(const std::string& label,
@@ -212,16 +244,16 @@ void run_pipeline_scenario(const std::string& label,
 int main() {
     std::cout << "=== edge-trt-pipeline C++17 Systems Benchmark Suite ===\n\n";
 
-    std::cout << "[1] Queue Microbenchmark: Lock-Free SPSC vs std::mutex + std::deque\n"
-              << "    (5M sustained ops throughput + 200K ping-pong one-way latency)\n\n";
+    std::cout << "[1] Queue Microbenchmark: Lock-Free SPSC vs Pre-Allocated std::mutex Ring\n"
+              << "    (5M sustained 2-thread ops + 200K ping-pong one-way latency, 0 heap allocs)\n\n";
 
     const auto spsc_res = run_queue_bench<SpscRingBuffer<std::uint64_t, 1024>>(
         "Lock-Free SPSC (alignas " + std::to_string(kCacheLineSize) + ")",
         []() { return std::make_unique<SpscRingBuffer<std::uint64_t, 1024>>(); });
 
-    const auto mutex_res = run_queue_bench<MutexQueue<std::uint64_t>>(
-        "std::mutex + std::deque",
-        []() { return std::make_unique<MutexQueue<std::uint64_t>>(1024); });
+    const auto mutex_res = run_queue_bench<MutexRingBuffer<std::uint64_t, 1024>>(
+        "std::mutex Ring (0-alloc)",
+        []() { return std::make_unique<MutexRingBuffer<std::uint64_t, 1024>>(); });
 
     std::cout << "| Queue Implementation        | Throughput (M ops/s) | ns/op | p50 (ns) | p95 (ns) | p99 (ns) | p99.9 (ns) |\n"
               << "|-----------------------------|----------------------|-------|----------|----------|----------|------------|\n";

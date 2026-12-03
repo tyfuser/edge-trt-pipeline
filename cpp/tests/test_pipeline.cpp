@@ -448,24 +448,38 @@ void test_pipeline_lease_authorization_and_estop() {
     }
 
     // 2. E-Stop latched: control_loop() rejects every frame, zeroes actuator output,
-    //    never invokes control_cb_, and increments unauthorized_drops_.
+    //    sets estop_active=true & authorized=false, ALWAYS dispatches zero-torque command
+    //    to control_cb_, and increments unauthorized_drops_.
     auto estop_res = lease.acquire("estop_btn", "tok_estop", std::chrono::milliseconds{100});
     EXPECT_EQ(estop_res.status, LeaseStatus::Preempted);
 
     {
-        std::atomic<std::uint64_t> cb_count{0};
+        std::atomic<std::uint64_t> estop_cb_count{0};
+        std::atomic<bool> all_zero_and_flagged{true};
         AsyncPipeline pipeline(
             cfg, backend,
-            [&](const FrameSlot&) { cb_count.fetch_add(1, std::memory_order_relaxed); },
+            [&](const FrameSlot& slot) {
+                if (slot.authorized || !slot.estop_active) {
+                    all_zero_and_flagged.store(false, std::memory_order_relaxed);
+                }
+                for (float v : slot.action_output) {
+                    if (v != 0.0f) {
+                        all_zero_and_flagged.store(false, std::memory_order_relaxed);
+                    }
+                }
+                estop_cb_count.fetch_add(1, std::memory_order_relaxed);
+            },
             &lease, LeaseToken{"vla_policy", "tok_vla", acq.fencing_epoch});
 
         EXPECT_TRUE(pipeline.start());
         pipeline.wait_until_complete();
 
         const auto m = pipeline.metrics();
-        EXPECT_EQ(cb_count.load(), std::uint64_t{0});
+        EXPECT_TRUE(estop_cb_count.load() > 0);
+        EXPECT_TRUE(all_zero_and_flagged.load());
         EXPECT_EQ(m.controlled_frames, std::uint64_t{0});
         EXPECT_TRUE(m.unauthorized_drops > 0);
+        EXPECT_EQ(estop_cb_count.load(), m.unauthorized_drops + m.watchdog_trips);
         EXPECT_EQ(pipeline.available_free_slots(), cfg.pool_size);
     }
 
@@ -486,6 +500,136 @@ void test_pipeline_lease_authorization_and_estop() {
     std::cout << "[PASS] test_pipeline_lease_authorization_and_estop\n";
 }
 
+void test_seqlock_authorize_fast_and_concurrency() {
+    using Clock = std::chrono::steady_clock;
+    auto fake_now = Clock::now();
+    ControlLeaseMutex lease(
+        std::chrono::milliseconds{50},
+        std::chrono::milliseconds{5000},
+        [&fake_now]() { return fake_now; });
+
+    EXPECT_TRUE(lease.register_client("vla", "tok_vla", ControlPriority::CloudVLA));
+    EXPECT_TRUE(lease.register_client("estop", "tok_estop", ControlPriority::SafetyEStop));
+
+    const auto to_ns = [](Clock::time_point tp) -> std::uint64_t {
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count());
+    };
+    const std::uint64_t vla_hash = ControlLeaseMutex::hash_client_id("vla");
+    const std::uint64_t other_hash = ControlLeaseMutex::hash_client_id("other");
+
+    // Before acquire -> Expired.
+    EXPECT_EQ(lease.authorize_fast(vla_hash, 1, to_ns(fake_now)), LeaseStatus::Expired);
+
+    auto acq = lease.acquire("vla", "tok_vla", std::chrono::milliseconds{200});
+    EXPECT_EQ(acq.status, LeaseStatus::Acquired);
+
+    // Valid holder + epoch + within TTL -> Acquired.
+    EXPECT_EQ(lease.authorize_fast(vla_hash, acq.fencing_epoch, to_ns(fake_now)),
+              LeaseStatus::Acquired);
+    // Wrong holder hash -> DeniedNotHolder.
+    EXPECT_EQ(lease.authorize_fast(other_hash, acq.fencing_epoch, to_ns(fake_now)),
+              LeaseStatus::DeniedNotHolder);
+    // Stale epoch -> DeniedStaleEpoch.
+    EXPECT_EQ(lease.authorize_fast(vla_hash, acq.fencing_epoch + 1, to_ns(fake_now)),
+              LeaseStatus::DeniedStaleEpoch);
+    // Past deadline -> Expired (wait-free without calling cold path).
+    EXPECT_EQ(lease.authorize_fast(vla_hash, acq.fencing_epoch,
+                                   to_ns(fake_now + std::chrono::milliseconds{250})),
+              LeaseStatus::Expired);
+
+    // E-Stop latch immediately reflected via seqlock.
+    auto es = lease.acquire("estop", "tok_estop", std::chrono::milliseconds{100});
+    EXPECT_EQ(es.status, LeaseStatus::Preempted);
+    EXPECT_TRUE(lease.is_estop_latched_fast());
+    EXPECT_EQ(lease.authorize_fast(vla_hash, acq.fencing_epoch, to_ns(fake_now)),
+              LeaseStatus::DeniedEStopLatched);
+
+    EXPECT_EQ(lease.clear_estop("estop", "tok_estop").status, LeaseStatus::Released);
+    EXPECT_TRUE(!lease.is_estop_latched_fast());
+    EXPECT_EQ(lease.authorize_fast(vla_hash, acq.fencing_epoch, to_ns(fake_now)),
+              LeaseStatus::Expired);
+
+    // Multi-threaded seqlock writer/reader stress test (verifies TSan cleanliness).
+    ControlLeaseMutex mt_lease(std::chrono::milliseconds{20}, std::chrono::milliseconds{5000});
+    mt_lease.register_client("op", "tok_op", ControlPriority::LocalTeleop);
+    mt_lease.register_client("es", "tok_es", ControlPriority::SafetyEStop);
+    const std::uint64_t op_hash = ControlLeaseMutex::hash_client_id("op");
+
+    std::atomic<bool> stop_reader{false};
+    std::atomic<std::uint64_t> reads{0};
+    std::thread reader([&]() {
+        while (!stop_reader.load(std::memory_order_acquire)) {
+            const std::uint64_t now_ns = to_ns(Clock::now());
+            const auto st = mt_lease.authorize_fast(op_hash, 1, now_ns);
+            (void)st;
+            reads.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    for (int i = 0; i < 1000; ++i) {
+        auto r = mt_lease.acquire("op", "tok_op", std::chrono::milliseconds{100});
+        if (r.ok()) {
+            mt_lease.renew("op", "tok_op", r.fencing_epoch, std::chrono::milliseconds{100});
+            if ((i % 10) == 0) {
+                mt_lease.acquire("es", "tok_es", std::chrono::milliseconds{100});
+                mt_lease.clear_estop("es", "tok_es");
+            } else {
+                mt_lease.release("op", "tok_op", r.fencing_epoch);
+            }
+        }
+    }
+    stop_reader.store(true, std::memory_order_release);
+    reader.join();
+
+    EXPECT_TRUE(reads.load() > 0);
+    std::cout << "[PASS] test_seqlock_authorize_fast_and_concurrency (reads="
+              << reads.load() << ")\n";
+}
+
+void test_pipeline_watchdog_fail_safe() {
+    PipelineConfig cfg{};
+    cfg.target_fps = 60.0;
+    cfg.pool_size = 8;
+    cfg.input_elements = 256;
+    cfg.backpressure = BackpressurePolicy::DropOldest;
+    cfg.max_frames = 3;
+    cfg.simulated_control_us = 10;
+    cfg.control_watchdog_ms = 20;  // 20 ms watchdog
+
+    // 100 ms simulated inference stall >> 20 ms watchdog timeout.
+    auto stalled_backend = std::make_shared<MockTensorRTBackend>(100000, 8);
+
+    std::atomic<std::uint64_t> watchdog_cb_count{0};
+    std::atomic<bool> watchdog_frames_zeroed{true};
+
+    AsyncPipeline pipeline(cfg, stalled_backend, [&](const FrameSlot& slot) {
+        if (slot.watchdog_triggered) {
+            watchdog_cb_count.fetch_add(1, std::memory_order_relaxed);
+            if (slot.authorized) {
+                watchdog_frames_zeroed.store(false, std::memory_order_relaxed);
+            }
+            for (float v : slot.action_output) {
+                if (v != 0.0f) {
+                    watchdog_frames_zeroed.store(false, std::memory_order_relaxed);
+                }
+            }
+        }
+    });
+
+    EXPECT_TRUE(pipeline.start());
+    pipeline.wait_until_complete();
+
+    const auto m = pipeline.metrics();
+    EXPECT_TRUE(m.watchdog_trips > 0);
+    EXPECT_EQ(watchdog_cb_count.load(), m.watchdog_trips);
+    EXPECT_TRUE(watchdog_frames_zeroed.load());
+    EXPECT_EQ(pipeline.available_free_slots(), cfg.pool_size);
+
+    std::cout << "[PASS] test_pipeline_watchdog_fail_safe (watchdog_trips="
+              << m.watchdog_trips << ")\n";
+}
+
 }  // namespace
 
 int main() {
@@ -495,9 +639,11 @@ int main() {
     test_lease_auth_ttl_and_renewal();
     test_lease_estop_latching_and_clear();
     test_lease_preemption_and_concurrency();
+    test_seqlock_authorize_fast_and_concurrency();
     test_pipeline_e2e_zero_leak_and_latency();
     test_pipeline_drop_oldest_backpressure();
     test_pipeline_lease_authorization_and_estop();
+    test_pipeline_watchdog_fail_safe();
 
     if (g_failures == 0) {
         std::cout << "=== ALL TESTS PASSED ===\n";

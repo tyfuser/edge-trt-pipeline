@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -111,7 +112,7 @@ public:
     std::size_t size_approx() const noexcept {
         const std::size_t r = consumer_.read_idx.load(std::memory_order_acquire);
         const std::size_t w = producer_.write_idx.load(std::memory_order_acquire);
-        return (w >= r) ? (w - r) : 0;
+        return (w >= r) ? std::min(Capacity, w - r) : 0;
     }
 
     bool empty_approx() const noexcept {

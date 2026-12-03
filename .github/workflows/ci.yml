@@ -37,3 +37,7 @@ jobs:
         run: |
           make clean
           make CXX=g++ CXXFLAGS="-std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wpedantic -Werror -pthread" test
+      - name: Build & test with ThreadSanitizer (TSan)
+        run: |
+          make clean
+          make CXX=g++ CXXFLAGS="-std=c++17 -O1 -g -fsanitize=thread -fno-omit-frame-pointer -Wall -Wextra -Wpedantic -Werror -pthread" test

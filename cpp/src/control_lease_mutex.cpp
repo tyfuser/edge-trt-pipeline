@@ -22,6 +22,88 @@ bool ControlLeaseMutex::constant_time_equals(const std::string& a,
     return diff == 0U;
 }
 
+std::uint64_t ControlLeaseMutex::hash_client_id(const std::string& client_id) noexcept {
+    if (client_id.empty()) {
+        return 0;
+    }
+    // 64-bit FNV-1a hash (deterministic, zero allocation).
+    std::uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : client_id) {
+        h ^= static_cast<std::uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return (h == 0) ? 1ULL : h;
+}
+
+void ControlLeaseMutex::publish_state_locked() noexcept {
+    const bool estop = has_holder_ && (holder_priority_ == ControlPriority::SafetyEStop);
+    const std::uint64_t deadline_ns =
+        has_holder_
+            ? static_cast<std::uint64_t>(std::max<std::int64_t>(
+                  0, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         expires_at_.time_since_epoch())
+                         .count()))
+            : 0ULL;
+    const std::uint64_t holder_hash = has_holder_ ? hash_client_id(holder_id_) : 0ULL;
+    const std::uint8_t priority = static_cast<std::uint8_t>(holder_priority_);
+
+    const std::uint64_t s = pub_seq_.load(std::memory_order_relaxed);
+    pub_seq_.store(s + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+
+    pub_epoch_.store(current_epoch_, std::memory_order_relaxed);
+    pub_holder_hash_.store(holder_hash, std::memory_order_relaxed);
+    pub_deadline_ns_.store(deadline_ns, std::memory_order_relaxed);
+    pub_priority_.store(priority, std::memory_order_relaxed);
+    pub_estop_latched_.store(estop, std::memory_order_relaxed);
+    pub_active_.store(has_holder_, std::memory_order_relaxed);
+
+    pub_seq_.store(s + 2, std::memory_order_release);
+}
+
+PublishedLeaseState ControlLeaseMutex::published_state() const noexcept {
+    PublishedLeaseState out{};
+    for (;;) {
+        const std::uint64_t s1 = pub_seq_.load(std::memory_order_acquire);
+        if ((s1 & 1ULL) != 0ULL) {
+            continue;
+        }
+        out.epoch = pub_epoch_.load(std::memory_order_relaxed);
+        out.holder_hash = pub_holder_hash_.load(std::memory_order_relaxed);
+        out.deadline_ns = pub_deadline_ns_.load(std::memory_order_relaxed);
+        out.priority = pub_priority_.load(std::memory_order_relaxed);
+        out.estop_latched = pub_estop_latched_.load(std::memory_order_relaxed);
+        out.active = pub_active_.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const std::uint64_t s2 = pub_seq_.load(std::memory_order_relaxed);
+        if (s1 == s2) {
+            return out;
+        }
+    }
+}
+
+LeaseStatus ControlLeaseMutex::authorize_fast(std::uint64_t client_hash,
+                                              std::uint64_t expected_epoch,
+                                              std::uint64_t now_ns) const noexcept {
+    const PublishedLeaseState st = published_state();
+    if (st.estop_latched) {
+        return LeaseStatus::DeniedEStopLatched;
+    }
+    if (!st.active) {
+        return LeaseStatus::Expired;
+    }
+    if (now_ns >= st.deadline_ns) {
+        return LeaseStatus::Expired;
+    }
+    if (client_hash == 0 || st.holder_hash != client_hash) {
+        return LeaseStatus::DeniedNotHolder;
+    }
+    if (st.epoch != expected_epoch) {
+        return LeaseStatus::DeniedStaleEpoch;
+    }
+    return LeaseStatus::Acquired;
+}
+
 void ControlLeaseMutex::expire_if_needed_locked(TimePoint now) noexcept {
     if (!has_holder_) {
         return;
@@ -38,6 +120,7 @@ void ControlLeaseMutex::expire_if_needed_locked(TimePoint now) noexcept {
         expires_at_ = TimePoint{};
         ++current_epoch_;
         ++total_expirations_;
+        publish_state_locked();
     }
 }
 
@@ -74,6 +157,7 @@ bool ControlLeaseMutex::revoke_client(const std::string& client_id) {
         holder_priority_ = ControlPriority::AutonomousPolicy;
         expires_at_ = TimePoint{};
         ++current_epoch_;
+        publish_state_locked();
     }
     return true;
 }
@@ -114,6 +198,7 @@ LeaseResult ControlLeaseMutex::acquire(const std::string& client_id,
         expires_at_ = now + ttl;
         ++current_epoch_;
         ++total_acquisitions_;
+        publish_state_locked();
         return LeaseResult{
             LeaseStatus::Acquired,
             current_epoch_,
@@ -128,6 +213,7 @@ LeaseResult ControlLeaseMutex::acquire(const std::string& client_id,
         holder_priority_ = cred->priority;
         expires_at_ = now + ttl;
         ++total_renewals_;
+        publish_state_locked();
         return LeaseResult{
             LeaseStatus::Renewed,
             current_epoch_,
@@ -146,6 +232,7 @@ LeaseResult ControlLeaseMutex::acquire(const std::string& client_id,
         ++current_epoch_;
         ++total_preemptions_;
         ++total_acquisitions_;
+        publish_state_locked();
         return LeaseResult{
             LeaseStatus::Preempted,
             current_epoch_,
@@ -227,6 +314,7 @@ LeaseResult ControlLeaseMutex::renew(const std::string& client_id,
 
     expires_at_ = now + ttl;
     ++total_renewals_;
+    publish_state_locked();
     return LeaseResult{
         LeaseStatus::Renewed,
         current_epoch_,
@@ -363,6 +451,7 @@ LeaseResult ControlLeaseMutex::release(const std::string& client_id,
     holder_priority_ = ControlPriority::AutonomousPolicy;
     expires_at_ = TimePoint{};
     ++current_epoch_;
+    publish_state_locked();
     return LeaseResult{
         LeaseStatus::Released,
         current_epoch_,
@@ -415,6 +504,7 @@ LeaseResult ControlLeaseMutex::clear_estop(const std::string& client_id,
     holder_priority_ = ControlPriority::AutonomousPolicy;
     expires_at_ = TimePoint{};
     ++current_epoch_;
+    publish_state_locked();
     return LeaseResult{
         LeaseStatus::Released,
         current_epoch_,

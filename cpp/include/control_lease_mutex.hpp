@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -36,6 +37,16 @@ struct LeaseToken {
     std::string client_id{};
     std::string auth_token{};
     std::uint64_t fencing_epoch{0};
+};
+
+/// POD snapshot published via wait-free seqlock for zero-lock control-loop authorization.
+struct PublishedLeaseState {
+    std::uint64_t epoch{0};
+    std::uint64_t holder_hash{0};
+    std::uint64_t deadline_ns{0};
+    std::uint8_t priority{0};
+    bool estop_latched{false};
+    bool active{false};
 };
 
 struct LeaseResult {
@@ -117,10 +128,26 @@ public:
                       std::uint64_t expected_epoch,
                       Duration ttl);
 
-    /// Hot-path gate for every incoming actuator/teleop command packet.
+    /// Hot-path gate for every incoming actuator/teleop command packet (full mutex + token check).
     LeaseResult authorize_command(const std::string& client_id,
                                   const std::string& auth_token,
                                   std::uint64_t fencing_epoch);
+
+    /// Deterministic 64-bit FNV-1a hash of a client_id (0 reserved for empty/none).
+    static std::uint64_t hash_client_id(const std::string& client_id) noexcept;
+
+    /// Wait-free seqlock snapshot of the currently published lease state (zero locks, zero allocs).
+    PublishedLeaseState published_state() const noexcept;
+
+    /// Wait-free seqlock hot-path authorization for real-time control loops (zero locks, zero allocs).
+    LeaseStatus authorize_fast(std::uint64_t client_hash,
+                               std::uint64_t expected_epoch,
+                               std::uint64_t now_ns) const noexcept;
+
+    /// Wait-free check whether SafetyEStop is currently latched.
+    bool is_estop_latched_fast() const noexcept {
+        return published_state().estop_latched;
+    }
 
     /// Explicitly relinquish control authority (cannot release a latched SafetyEStop).
     LeaseResult release(const std::string& client_id,
@@ -142,6 +169,7 @@ private:
 
     static bool constant_time_equals(const std::string& a, const std::string& b) noexcept;
     void expire_if_needed_locked(TimePoint now) noexcept;
+    void publish_state_locked() noexcept;
     const ClientCredential* authenticate_locked(const std::string& client_id,
                                                 const std::string& auth_token) noexcept;
 
@@ -157,6 +185,16 @@ private:
     ControlPriority holder_priority_{ControlPriority::AutonomousPolicy};
     std::uint64_t current_epoch_{0};
     TimePoint expires_at_{};
+
+    // Standard C++17 / TSan-clean seqlock for lock-free hot-path readers.
+    // Writers serialize under mu_; readers retry only if seq is odd or changed.
+    alignas(64) std::atomic<std::uint64_t> pub_seq_{0};
+    std::atomic<std::uint64_t> pub_epoch_{0};
+    std::atomic<std::uint64_t> pub_holder_hash_{0};
+    std::atomic<std::uint64_t> pub_deadline_ns_{0};
+    std::atomic<std::uint8_t> pub_priority_{0};
+    std::atomic<bool> pub_estop_latched_{false};
+    std::atomic<bool> pub_active_{false};
 
     std::uint64_t total_acquisitions_{0};
     std::uint64_t total_renewals_{0};

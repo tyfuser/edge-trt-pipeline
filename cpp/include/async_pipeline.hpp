@@ -1,6 +1,7 @@
 #pragma once
 
 #include "control_lease_mutex.hpp"
+#include "inference_backend.hpp"
 #include "spsc_ring_buffer.hpp"
 
 #include <array>
@@ -10,7 +11,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -66,56 +66,6 @@ private:
     std::atomic<double> max_us_{0.0};
 };
 
-struct FrameSlot {
-    using Clock = std::chrono::steady_clock;
-    using TimePoint = Clock::time_point;
-
-    std::uint32_t slot_id{0};
-    std::uint64_t frame_seq{0};
-
-    TimePoint capture_ts{};
-    TimePoint infer_start_ts{};
-    TimePoint infer_end_ts{};
-    TimePoint control_end_ts{};
-
-    /// Pre-allocated CHW tensor buffer (zero heap allocation in hot path).
-    std::vector<float> tensor_buffer;
-
-    /// Inferred robot action vector (e.g., 7-DoF arm + gripper + base twist).
-    std::array<float, 16> action_output{};
-    std::size_t action_dim{0};
-    bool authorized{true};
-};
-
-/// Pluggable edge inference backend interface (TensorRT / ONNX Runtime / Mock).
-class IInferenceBackend {
-public:
-    virtual ~IInferenceBackend() = default;
-    virtual bool infer(const FrameSlot& input,
-                       std::array<float, 16>& action_out,
-                       std::size_t& action_dim) = 0;
-};
-
-/**
- * @brief Deterministic TensorRT FP16/INT8 mock backend for benchmarking and CI.
- *
- * Reads the zero-copy input tensor (exercising real memory bandwidth) and paces
- * to a configurable compute latency to model Jetson Orin / TensorRT engines.
- */
-class MockTensorRTBackend final : public IInferenceBackend {
-public:
-    explicit MockTensorRTBackend(std::uint32_t simulated_infer_us = 1500,
-                                 std::size_t action_dim = 8) noexcept;
-
-    bool infer(const FrameSlot& input,
-               std::array<float, 16>& action_out,
-               std::size_t& action_dim) override;
-
-private:
-    std::uint32_t simulated_infer_us_;
-    std::size_t action_dim_;
-};
-
 struct PipelineConfig {
     double target_fps{60.0};
     std::size_t pool_size{16};
@@ -123,6 +73,8 @@ struct PipelineConfig {
     BackpressurePolicy backpressure{BackpressurePolicy::DropOldest};
     std::uint64_t max_frames{0};  // 0 = run until stop()
     std::uint32_t simulated_control_us{50};
+    /// Control-loop watchdog timeout in ms (0 = disabled). Emits zeroed fail-safe command on stall.
+    std::uint32_t control_watchdog_ms{50};
 };
 
 struct PipelineMetrics {
@@ -132,6 +84,7 @@ struct PipelineMetrics {
     std::uint64_t dropped_backpressure_frames{0};
     std::uint64_t dropped_stale_frames{0};
     std::uint64_t unauthorized_drops{0};
+    std::uint64_t watchdog_trips{0};
     double elapsed_sec{0.0};
     double effective_fps{0.0};
     double frame_drop_rate{0.0};  // in [0.0, 1.0]
@@ -217,8 +170,8 @@ private:
     ControlCallback control_cb_;
 
     ControlLeaseMutex* lease_mutex_{nullptr};
-    mutable std::mutex lease_token_mu_;
-    LeaseToken lease_token_{};
+    std::atomic<std::uint64_t> lease_client_hash_{0};
+    std::atomic<std::uint64_t> lease_epoch_{0};
 
     std::vector<FrameSlot> frame_pool_;
     std::vector<std::uint32_t> local_free_slots_;
@@ -247,6 +200,7 @@ private:
     std::atomic<std::uint64_t> dropped_backpressure_frames_{0};
     std::atomic<std::uint64_t> dropped_stale_frames_{0};
     std::atomic<std::uint64_t> unauthorized_drops_{0};
+    std::atomic<std::uint64_t> watchdog_trips_{0};
 
     // Each histogram is written exclusively by a single pipeline thread and read atomically.
     LatencyHistogram queue_delay_hist_;

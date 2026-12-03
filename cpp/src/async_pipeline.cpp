@@ -65,16 +65,27 @@ void LatencyHistogram::record_us(double us) noexcept {
 
 LatencySummary LatencyHistogram::summarize() const noexcept {
     LatencySummary s{};
-    const std::uint64_t c = count_.load(std::memory_order_acquire);
-    if (c == 0) {
+
+    // Snapshot all buckets first so total_count is strictly consistent with
+    // the bucket distribution (eliminates torn reads between count_ and buckets_).
+    std::vector<std::uint64_t> snap(kTotalBuckets, 0);
+    std::uint64_t total_count = 0;
+    for (std::size_t i = 0; i < kTotalBuckets; ++i) {
+        const std::uint64_t b = buckets_[i].load(std::memory_order_relaxed);
+        snap[i] = b;
+        total_count += b;
+    }
+    if (total_count == 0) {
         return s;
     }
+
+    const std::uint64_t c_hint = count_.load(std::memory_order_acquire);
     const double min_v = min_us_.load(std::memory_order_relaxed);
-    const double max_v = max_us_.load(std::memory_order_relaxed);
+    const double max_v = std::max(min_v, max_us_.load(std::memory_order_relaxed));
     const double sum_v = sum_us_.load(std::memory_order_relaxed);
 
-    auto target_for = [c](double p) -> std::uint64_t {
-        const double rank = std::ceil((p / 100.0) * static_cast<double>(c));
+    auto target_for = [total_count](double p) -> std::uint64_t {
+        const double rank = std::ceil((p / 100.0) * static_cast<double>(total_count));
         return std::max<std::uint64_t>(1, static_cast<std::uint64_t>(rank));
     };
 
@@ -106,7 +117,7 @@ LatencySummary LatencyHistogram::summarize() const noexcept {
 
     std::uint64_t cumulative = 0;
     for (std::size_t i = 0; i < kTotalBuckets; ++i) {
-        cumulative += buckets_[i].load(std::memory_order_relaxed);
+        cumulative += snap[i];
         if (!found50 && cumulative >= t50) {
             p50 = bucket_val(i);
             found50 = true;
@@ -126,9 +137,9 @@ LatencySummary LatencyHistogram::summarize() const noexcept {
         }
     }
 
-    s.count = c;
+    s.count = total_count;
     s.min_us = min_v;
-    s.mean_us = sum_v / static_cast<double>(c);
+    s.mean_us = (c_hint > 0) ? (sum_v / static_cast<double>(c_hint)) : p50;
     s.p50_us = p50;
     s.p95_us = p95;
     s.p99_us = p99;
@@ -203,7 +214,8 @@ AsyncPipeline::AsyncPipeline(const PipelineConfig& config,
       backend_(std::move(backend)),
       control_cb_(std::move(control_cb)),
       lease_mutex_(lease_mutex),
-      lease_token_(std::move(lease_token)) {
+      lease_client_hash_(ControlLeaseMutex::hash_client_id(lease_token.client_id)),
+      lease_epoch_(lease_token.fencing_epoch) {
     if (!backend_) {
         throw std::invalid_argument("AsyncPipeline requires a non-null IInferenceBackend");
     }
@@ -229,8 +241,9 @@ AsyncPipeline::~AsyncPipeline() {
 }
 
 void AsyncPipeline::set_lease_token(LeaseToken token) {
-    std::lock_guard<std::mutex> lock(lease_token_mu_);
-    lease_token_ = std::move(token);
+    lease_client_hash_.store(
+        ControlLeaseMutex::hash_client_id(token.client_id), std::memory_order_release);
+    lease_epoch_.store(token.fencing_epoch, std::memory_order_release);
 }
 
 void AsyncPipeline::precise_wait_until(FrameSlot::TimePoint target) noexcept {
@@ -273,6 +286,7 @@ bool AsyncPipeline::start() {
     dropped_backpressure_frames_.store(0, std::memory_order_relaxed);
     dropped_stale_frames_.store(0, std::memory_order_relaxed);
     unauthorized_drops_.store(0, std::memory_order_relaxed);
+    watchdog_trips_.store(0, std::memory_order_relaxed);
 
     queue_delay_hist_.reset();
     inference_hist_.reset();
@@ -492,11 +506,43 @@ void AsyncPipeline::infer_loop() {
 void AsyncPipeline::control_loop() {
     std::uint32_t idle_spins = 0;
 
+    // Pre-allocated fail-safe frame used by the control watchdog (zero hot-path allocations).
+    FrameSlot watchdog_slot{};
+    watchdog_slot.slot_id = 0xFFFFFFFFu;
+    watchdog_slot.action_output.fill(0.0f);
+    watchdog_slot.action_dim = 8;
+    watchdog_slot.authorized = false;
+    watchdog_slot.watchdog_triggered = true;
+
+    const auto watchdog_period = std::chrono::milliseconds(config_.control_watchdog_ms);
+    auto last_frame_ts = FrameSlot::Clock::now();
+    std::uint64_t last_seq = 0;
+    std::size_t last_action_dim = 8;
+
     while (true) {
         std::uint32_t slot_id = 0;
         if (!infer_to_control_.try_pop(slot_id)) {
             if (infer_done_.load(std::memory_order_acquire)) {
                 break;
+            }
+            if (config_.control_watchdog_ms > 0) {
+                const auto now = FrameSlot::Clock::now();
+                if (now - last_frame_ts >= watchdog_period) {
+                    watchdog_slot.frame_seq = last_seq;
+                    watchdog_slot.action_output.fill(0.0f);
+                    watchdog_slot.action_dim = last_action_dim;
+                    watchdog_slot.authorized = false;
+                    watchdog_slot.estop_active =
+                        (lease_mutex_ != nullptr && lease_mutex_->is_estop_latched_fast());
+                    watchdog_slot.watchdog_triggered = true;
+                    watchdog_slot.control_end_ts = now;
+
+                    watchdog_trips_.fetch_add(1, std::memory_order_relaxed);
+                    if (control_cb_) {
+                        control_cb_(watchdog_slot);
+                    }
+                    last_frame_ts = now;
+                }
             }
             if (++idle_spins < 64) {
                 std::this_thread::yield();
@@ -509,26 +555,44 @@ void AsyncPipeline::control_loop() {
 
         FrameSlot& slot = frame_pool_[slot_id];
         const auto ctrl_start = FrameSlot::Clock::now();
+        last_frame_ts = ctrl_start;
+        last_seq = slot.frame_seq;
+        if (slot.action_dim > 0) {
+            last_action_dim = slot.action_dim;
+        }
 
         bool authorized = true;
+        bool estop_active = false;
         if (lease_mutex_ != nullptr) {
-            LeaseToken tok;
-            {
-                std::lock_guard<std::mutex> lock(lease_token_mu_);
-                tok = lease_token_;
-            }
-            const LeaseResult auth =
-                lease_mutex_->authorize_command(tok.client_id, tok.auth_token, tok.fencing_epoch);
-            if (!auth.ok() || auth.holder_priority == ControlPriority::SafetyEStop) {
+            const std::uint64_t client_hash =
+                lease_client_hash_.load(std::memory_order_acquire);
+            const std::uint64_t expected_epoch =
+                lease_epoch_.load(std::memory_order_acquire);
+            const std::uint64_t now_ns = static_cast<std::uint64_t>(std::max<std::int64_t>(
+                0, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       ctrl_start.time_since_epoch())
+                       .count()));
+            const LeaseStatus status =
+                lease_mutex_->authorize_fast(client_hash, expected_epoch, now_ns);
+            if (status != LeaseStatus::Acquired) {
                 authorized = false;
+                estop_active = (status == LeaseStatus::DeniedEStopLatched);
             }
         }
 
         slot.authorized = authorized;
+        slot.estop_active = estop_active;
+        slot.watchdog_triggered = false;
+
         if (!authorized) {
-            // Fail-safe: zero actuator output and hold safe state; drop unauthorized frame.
+            // Fail-safe: explicitly zero actuator output and ALWAYS dispatch to control_cb_
+            // so physical actuators receive an explicit zero/damping command rather than
+            // holding their last nonzero torque.
             slot.action_output.fill(0.0f);
             unauthorized_drops_.fetch_add(1, std::memory_order_relaxed);
+            if (control_cb_) {
+                control_cb_(slot);
+            }
             slot.control_end_ts = FrameSlot::Clock::now();
         } else {
             if (control_cb_) {
@@ -563,6 +627,7 @@ PipelineMetrics AsyncPipeline::metrics() const {
         dropped_backpressure_frames_.load(std::memory_order_acquire);
     m.dropped_stale_frames = dropped_stale_frames_.load(std::memory_order_acquire);
     m.unauthorized_drops = unauthorized_drops_.load(std::memory_order_acquire);
+    m.watchdog_trips = watchdog_trips_.load(std::memory_order_acquire);
 
     const std::int64_t start_ns = start_time_ns_.load(std::memory_order_acquire);
     const std::int64_t finish_ns =

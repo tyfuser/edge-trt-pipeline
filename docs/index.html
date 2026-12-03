@@ -1,0 +1,1092 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>edge-trt-pipeline — Real-Time Pipeline & Fail-Safe Replay Visualizer</title>
+  <style>
+    :root {
+      --bg: #080c14;
+      --surface: #0f1623;
+      --surface-2: #151e2f;
+      --border: #1f2c44;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --cyan: #38bdf8;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --rose: #f43f5e;
+      --violet: #a78bfa;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: radial-gradient(circle at 20% 0%, #101a2e 0%, var(--bg) 55%);
+      color: var(--text);
+      font-family: var(--sans);
+      min-height: 100vh;
+      line-height: 1.45;
+      padding: 20px 24px 36px;
+    }
+
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand h1 {
+      font-size: 1.35rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .badge {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--cyan);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      font-weight: 600;
+    }
+
+    .brand p {
+      font-size: 0.86rem;
+      color: var(--muted);
+      margin-top: 3px;
+    }
+
+    .header-links {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+    }
+
+    .link-btn {
+      color: var(--text);
+      text-decoration: none;
+      font-size: 0.82rem;
+      font-family: var(--mono);
+      padding: 6px 12px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      transition: border-color 0.15s, background 0.15s;
+    }
+
+    .link-btn:hover {
+      border-color: var(--cyan);
+      background: var(--surface-2);
+    }
+
+    .controls-bar {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 16px;
+      justify-content: space-between;
+    }
+
+    .ctrl-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .ctrl-label {
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .segmented {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 3px;
+      gap: 3px;
+    }
+
+    .segmented button {
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      padding: 6px 12px;
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+
+    .segmented button.active {
+      background: rgba(56, 189, 248, 0.18);
+      color: var(--cyan);
+      font-weight: 600;
+    }
+
+    .slider-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: 8px;
+    }
+
+    input[type="range"] {
+      accent-color: var(--cyan);
+      width: 120px;
+      cursor: pointer;
+    }
+
+    .slider-val {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      min-width: 48px;
+      color: var(--cyan);
+      font-weight: 600;
+    }
+
+    .btn {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      cursor: pointer;
+      transition: all 0.15s;
+      background: var(--surface-2);
+      color: var(--text);
+    }
+
+    .btn:hover { filter: brightness(1.12); }
+
+    .btn-estop {
+      background: rgba(244, 63, 94, 0.16);
+      border-color: rgba(244, 63, 94, 0.55);
+      color: #fda4af;
+    }
+
+    .btn-estop.latched {
+      background: var(--rose);
+      border-color: #fb7185;
+      color: #fff;
+      box-shadow: 0 0 18px rgba(244, 63, 94, 0.45);
+    }
+
+    .btn-clear {
+      background: rgba(16, 185, 129, 0.14);
+      border-color: rgba(16, 185, 129, 0.5);
+      color: #6ee7b7;
+    }
+
+    .btn-stall {
+      background: rgba(245, 158, 11, 0.14);
+      border-color: rgba(245, 158, 11, 0.5);
+      color: #fcd34d;
+    }
+
+    .btn-stall.active {
+      background: var(--amber);
+      border-color: #fbbf24;
+      color: #0b0f17;
+      box-shadow: 0 0 16px rgba(245, 158, 11, 0.4);
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+      gap: 12px;
+    }
+
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .kpi-title {
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .kpi-val {
+      font-family: var(--mono);
+      font-size: 1.32rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .kpi-sub {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--muted);
+    }
+
+    .kpi.ok .kpi-val { color: var(--emerald); }
+    .kpi.warn .kpi-val { color: var(--amber); }
+    .kpi.danger .kpi-val { color: var(--rose); }
+    .kpi.info .kpi-val { color: var(--cyan); }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .panel-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .panel-title {
+      font-family: var(--mono);
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .legend {
+      display: flex;
+      gap: 14px;
+      flex-wrap: wrap;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--muted);
+    }
+
+    .legend span {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+
+    canvas {
+      width: 100%;
+      display: block;
+      border-radius: 8px;
+      background: #0a0f1a;
+      border: 1px solid #172235;
+    }
+
+    .charts-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+
+    @media (max-width: 900px) {
+      .charts-grid { grid-template-columns: 1fr; }
+    }
+
+    .event-log {
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      background: #0a0f1a;
+      border: 1px solid #172235;
+      border-radius: 8px;
+      padding: 10px 12px;
+      height: 110px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .log-entry { color: var(--muted); }
+    .log-entry.estop { color: #fda4af; }
+    .log-entry.watchdog { color: #fcd34d; }
+    .log-entry.ok { color: #6ee7b7; }
+    .log-entry.info { color: #7dd3fc; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <h1>
+          edge-trt-pipeline
+          <span class="badge">C++17 Lock-Free Runtime Visualizer</span>
+        </h1>
+        <p>Interactive 3-stage SPSC pipeline, DropOldest vs Block/FIFO backpressure, wait-free seqlock E-Stop &amp; 50 ms watchdog simulator</p>
+      </div>
+      <div class="header-links">
+        <a class="link-btn" href="https://github.com/tyfuser/edge-trt-pipeline" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </header>
+
+    <section class="controls-bar">
+      <div class="ctrl-group">
+        <span class="ctrl-label">Backpressure</span>
+        <div class="segmented" role="group" aria-label="Backpressure Policy">
+          <button id="btnDropOldest" class="active">DropOldest (Freshness)</button>
+          <button id="btnBlockFifo">Block / FIFO</button>
+        </div>
+
+        <div class="slider-wrap">
+          <span class="ctrl-label">Infer Latency</span>
+          <input id="inferSlider" type="range" min="2" max="24" step="1" value="12" />
+          <span id="inferVal" class="slider-val">12 ms</span>
+        </div>
+      </div>
+
+      <div class="ctrl-group">
+        <button id="btnEstop" class="btn btn-estop">⚡ Trigger E-Stop</button>
+        <button id="btnClearEstop" class="btn btn-clear">✓ Clear E-Stop</button>
+        <button id="btnStall" class="btn btn-stall">⏱ Inject Inference Stall (Watchdog)</button>
+        <button id="btnPause" class="btn">⏸ Pause</button>
+        <button id="btnReset" class="btn">↺ Reset</button>
+      </div>
+    </section>
+
+    <section class="kpi-grid">
+      <div class="kpi info">
+        <span class="kpi-title">Effective Control FPS</span>
+        <span id="kpiFps" class="kpi-val">0.0</span>
+        <span class="kpi-sub">Camera: 120.0 FPS</span>
+      </div>
+      <div class="kpi" id="kpiP99Card">
+        <span class="kpi-title">Frame-Age E2E p99</span>
+        <span id="kpiP99" class="kpi-val">0.0 ms</span>
+        <span id="kpiP50" class="kpi-sub">p50: 0.0 ms | p95: 0.0 ms</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-title">SPSC Queue Depth</span>
+        <span id="kpiQueue" class="kpi-val">0 / 16</span>
+        <span id="kpiStale" class="kpi-sub">Stale dropped: 0</span>
+      </div>
+      <div class="kpi ok" id="kpiTorqueCard">
+        <span class="kpi-title">Actuator Torque Out</span>
+        <span id="kpiTorque" class="kpi-val">0.00 N·m</span>
+        <span id="kpiAuthState" class="kpi-sub">Seqlock: AUTHORIZED</span>
+      </div>
+      <div class="kpi" id="kpiEstopCard">
+        <span class="kpi-title">Zero-Torque E-Stop Cmds</span>
+        <span id="kpiUnauth" class="kpi-val">0</span>
+        <span id="kpiEpoch" class="kpi-sub">Fencing Epoch: #1</span>
+      </div>
+      <div class="kpi" id="kpiWdCard">
+        <span class="kpi-title">Watchdog Trips (50 ms)</span>
+        <span id="kpiWd" class="kpi-val">0</span>
+        <span class="kpi-sub">Fail-safe zero dispatch</span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <span class="panel-title">3-Stage Real-Time Pipeline Topology (Zero-Copy FrameSlot Pool · 16 Slots)</span>
+        <div class="legend">
+          <span><i class="dot" style="background: var(--cyan)"></i>Captured Frame</span>
+          <span><i class="dot" style="background: var(--emerald)"></i>Authorized Torque Cmd</span>
+          <span><i class="dot" style="background: var(--amber)"></i>Stale Dropped (DropOldest)</span>
+          <span><i class="dot" style="background: var(--rose)"></i>Fail-Safe 0.0 N·m (E-Stop / Watchdog)</span>
+        </div>
+      </div>
+      <canvas id="pipelineCanvas" width="1260" height="275"></canvas>
+    </section>
+
+    <section class="charts-grid">
+      <div class="panel">
+        <div class="panel-header">
+          <span class="panel-title">Live Frame-Age (E2E Latency) Histogram</span>
+          <span id="histNote" class="kpi-sub">Rolling window: 240 frames</span>
+        </div>
+        <canvas id="histCanvas" width="610" height="220"></canvas>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <span class="panel-title">Queue Depth &amp; Actuator Torque Command (N·m)</span>
+          <div class="legend">
+            <span><i class="dot" style="background: var(--emerald)"></i>Torque (N·m)</span>
+            <span><i class="dot" style="background: var(--violet)"></i>Queue Depth (slots)</span>
+          </div>
+        </div>
+        <canvas id="waveCanvas" width="610" height="220"></canvas>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <span class="panel-title">Control-Authority &amp; Safety Event Stream</span>
+        <span class="kpi-sub">ControlLeaseMutex Seqlock (authorize_fast: 1.2 ns/op) + Watchdog</span>
+      </div>
+      <div id="eventLog" class="event-log"></div>
+    </section>
+  </div>
+
+  <script>
+    (() => {
+      const POOL_SIZE = 16;
+      const CAM_FPS = 120;
+      const CAM_PERIOD_MS = 1000 / CAM_FPS; // 8.333 ms
+      const WATCHDOG_MS = 50;
+
+      // Simulation state (simulated milliseconds)
+      const state = {
+        simTimeMs: 0,
+        policy: 'DropOldest', // 'DropOldest' | 'Block'
+        inferMs: 12,
+        estopLatched: false,
+        stalled: false,
+        paused: false,
+        epoch: 1,
+
+        nextCaptureMs: 0,
+        frameSeq: 0,
+        q1: [], // capture_to_infer: { seq, captureMs }
+        q2: [], // infer_to_control: { seq, captureMs, torque }
+        inferActive: null, // { seq, captureMs, finishMs }
+        lastControlFrameMs: 0,
+        lastWatchdogTripMs: 0,
+
+        // Metrics
+        controlledWindow: [], // timestamps of authorized frames
+        e2eSamples: [],
+        staleDrops: 0,
+        backpressureDrops: 0,
+        unauthZeroCmds: 0,
+        watchdogTrips: 0,
+        currentTorque: 0,
+        lastDispatchMode: 'AUTHORIZED', // 'AUTHORIZED' | 'ESTOP_ZERO' | 'WATCHDOG_ZERO'
+
+        // Visual particles & history
+        particles: [],
+        waveHistory: [], // { torque, qDepth, mode }
+      };
+
+      // DOM refs
+      const btnDropOldest = document.getElementById('btnDropOldest');
+      const btnBlockFifo = document.getElementById('btnBlockFifo');
+      const inferSlider = document.getElementById('inferSlider');
+      const inferVal = document.getElementById('inferVal');
+      const btnEstop = document.getElementById('btnEstop');
+      const btnClearEstop = document.getElementById('btnClearEstop');
+      const btnStall = document.getElementById('btnStall');
+      const btnPause = document.getElementById('btnPause');
+      const btnReset = document.getElementById('btnReset');
+      const eventLog = document.getElementById('eventLog');
+
+      const pipeCanvas = document.getElementById('pipelineCanvas');
+      const pipeCtx = pipeCanvas.getContext('2d');
+      const histCanvas = document.getElementById('histCanvas');
+      const histCtx = histCanvas.getContext('2d');
+      const waveCanvas = document.getElementById('waveCanvas');
+      const waveCtx = waveCanvas.getContext('2d');
+
+      function logEvent(msg, cls = 'info') {
+        const el = document.createElement('div');
+        el.className = `log-entry ${cls}`;
+        const t = (state.simTimeMs / 1000).toFixed(3);
+        el.textContent = `[t=${t}s] ${msg}`;
+        eventLog.prepend(el);
+        while (eventLog.children.length > 40) {
+          eventLog.removeChild(eventLog.lastChild);
+        }
+      }
+
+      function spawnParticle(fromX, fromY, toX, toY, color, label = '') {
+        if (state.particles.length > 90) state.particles.shift();
+        state.particles.push({
+          fromX, fromY, toX, toY,
+          progress: 0,
+          speed: 0.055 + Math.random() * 0.02,
+          color,
+          label,
+        });
+      }
+
+      function inUseSlots() {
+        return state.q1.length + state.q2.length + (state.inferActive ? 1 : 0);
+      }
+
+      function stepSim(dtMs) {
+        const substeps = Math.max(1, Math.ceil(dtMs / 1.0));
+        const h = dtMs / substeps;
+
+        for (let s = 0; s < substeps; s++) {
+          state.simTimeMs += h;
+          const now = state.simTimeMs;
+
+          // Stage 1: Camera Capture (120 FPS)
+          if (now >= state.nextCaptureMs) {
+            state.nextCaptureMs += CAM_PERIOD_MS;
+            if (inUseSlots() < POOL_SIZE) {
+              state.frameSeq++;
+              state.q1.push({ seq: state.frameSeq, captureMs: now });
+              spawnParticle(175, 118, 285, 118, '#38bdf8');
+            } else {
+              state.backpressureDrops++;
+            }
+          }
+
+          // Stage 2: Inference (TRT / ORT)
+          if (!state.stalled) {
+            if (!state.inferActive && state.q1.length > 0) {
+              let item = state.q1.shift();
+              if (state.policy === 'DropOldest') {
+                while (state.q1.length > 0) {
+                  state.staleDrops++;
+                  spawnParticle(415, 140, 175, 222, '#f59e0b');
+                  item = state.q1.shift();
+                }
+              }
+              const jitter = (Math.random() - 0.5) * 1.4;
+              state.inferActive = {
+                seq: item.seq,
+                captureMs: item.captureMs,
+                finishMs: now + Math.max(1.0, state.inferMs + jitter),
+              };
+            }
+
+            if (state.inferActive && now >= state.inferActive.finishMs) {
+              const done = state.inferActive;
+              state.inferActive = null;
+              const torque = 1.8 * Math.sin(now * 0.004) + 0.6 * Math.cos(now * 0.011);
+              state.q2.push({ seq: done.seq, captureMs: done.captureMs, torque });
+              spawnParticle(645, 118, 745, 118, '#38bdf8');
+            }
+          }
+
+          // Stage 3: Control Loop + Wait-Free Seqlock Gate + Watchdog
+          if (state.q2.length > 0) {
+            const slot = state.q2.shift();
+            state.lastControlFrameMs = now;
+            state.lastWatchdogTripMs = now;
+
+            if (state.estopLatched) {
+              state.unauthZeroCmds++;
+              state.currentTorque = 0.0;
+              state.lastDispatchMode = 'ESTOP_ZERO';
+              spawnParticle(1035, 118, 1150, 118, '#f43f5e', '0.0');
+            } else {
+              const e2e = now - slot.captureMs;
+              state.e2eSamples.push(e2e);
+              if (state.e2eSamples.length > 240) state.e2eSamples.shift();
+              state.controlledWindow.push(now);
+              state.currentTorque = slot.torque;
+              state.lastDispatchMode = 'AUTHORIZED';
+              spawnParticle(1035, 118, 1150, 118, '#10b981');
+            }
+          } else if (now - state.lastControlFrameMs >= WATCHDOG_MS &&
+                     now - state.lastWatchdogTripMs >= WATCHDOG_MS) {
+            // Watchdog trip: synthesize zeroed fail-safe command!
+            state.lastWatchdogTripMs = now;
+            state.watchdogTrips++;
+            state.currentTorque = 0.0;
+            state.lastDispatchMode = 'WATCHDOG_ZERO';
+            spawnParticle(1035, 118, 1150, 118, '#f43f5e', 'WD 0.0');
+            if (state.watchdogTrips <= 3 || state.watchdogTrips % 5 === 0) {
+              logEvent(`WATCHDOG TRIP #${state.watchdogTrips}: No fresh frame for ${WATCHDOG_MS} ms -> dispatched fail-safe 0.00 N·m`, 'watchdog');
+            }
+          }
+        }
+
+        // Prune 1-second FPS window
+        const cutoff = state.simTimeMs - 1000;
+        while (state.controlledWindow.length > 0 && state.controlledWindow[0] < cutoff) {
+          state.controlledWindow.shift();
+        }
+
+        state.waveHistory.push({
+          torque: state.currentTorque,
+          qDepth: state.q1.length,
+          mode: state.lastDispatchMode,
+        });
+        if (state.waveHistory.length > 180) state.waveHistory.shift();
+      }
+
+      function percentile(arr, p) {
+        if (arr.length === 0) return 0;
+        const sorted = [...arr].sort((a, b) => a - b);
+        const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
+        return sorted[idx];
+      }
+
+      function drawRoundedRect(ctx, x, y, w, h, r, fill, stroke, lineWidth = 1.5) {
+        ctx.beginPath();
+        ctx.roundRect(x, y, w, h, r);
+        ctx.fillStyle = fill;
+        ctx.fill();
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = lineWidth;
+        ctx.stroke();
+      }
+
+      function drawPipeline() {
+        const ctx = pipeCtx;
+        const W = pipeCanvas.width;
+        const H = pipeCanvas.height;
+        ctx.clearRect(0, 0, W, H);
+
+        // Subtle grid
+        ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+        ctx.lineWidth = 1;
+        for (let x = 0; x < W; x += 30) {
+          ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+        }
+        for (let y = 0; y < H; y += 30) {
+          ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+        }
+
+        // Connector lines
+        ctx.strokeStyle = '#293a59';
+        ctx.lineWidth = 2.5;
+        const links = [
+          [175, 118, 285, 118],
+          [435, 118, 495, 118],
+          [645, 118, 745, 118],
+          [855, 118, 910, 118],
+          [1065, 118, 1125, 118],
+        ];
+        links.forEach(([x1, y1, x2, y2]) => {
+          ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+        });
+
+        // Free-slot return channel (bottom dashed line)
+        ctx.save();
+        ctx.setLineDash([6, 6]);
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(985, 178);
+        ctx.lineTo(985, 232);
+        ctx.lineTo(105, 232);
+        ctx.lineTo(105, 178);
+        ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = '#64748b';
+        ctx.font = '11px ui-monospace, monospace';
+        ctx.fillText('Lock-Free SPSC Free-Slot Return Channels (0-copy pool conservation: 16/16 slots)', 340, 252);
+
+        // Stage 1: Camera
+        drawRoundedRect(ctx, 25, 58, 150, 120, 10, '#111b2e', '#38bdf8', 1.8);
+        ctx.fillStyle = '#38bdf8';
+        ctx.font = 'bold 12px ui-monospace, monospace';
+        ctx.fillText('STAGE 1: CAPTURE', 38, 82);
+        ctx.fillStyle = '#e6edf7';
+        ctx.font = '12px ui-monospace, monospace';
+        ctx.fillText('120 FPS Camera', 38, 104);
+        ctx.fillStyle = '#8b9bb4';
+        ctx.font = '11px ui-monospace, monospace';
+        ctx.fillText(`Seq: #${state.frameSeq}`, 38, 126);
+        ctx.fillText(`Free slots: ${POOL_SIZE - inUseSlots()}/${POOL_SIZE}`, 38, 146);
+
+        // SPSC Ring 1
+        drawRoundedRect(ctx, 285, 68, 150, 100, 10, '#0d1524', '#334155', 1.5);
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = 'bold 11px ui-monospace, monospace';
+        ctx.fillText('SPSC RING 1', 298, 88);
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = '11px ui-monospace, monospace';
+        ctx.fillText(`Depth: ${state.q1.length} / 16`, 298, 108);
+        // Draw 16 mini slots
+        for (let i = 0; i < 16; i++) {
+          const sx = 298 + (i % 8) * 16;
+          const sy = 120 + Math.floor(i / 8) * 18;
+          ctx.fillStyle = i < state.q1.length
+            ? (state.policy === 'DropOldest' ? '#f59e0b' : '#38bdf8')
+            : '#1e293b';
+          ctx.fillRect(sx, sy, 12, 12);
+        }
+
+        // Stage 2: TRT / ORT Inference
+        const inferColor = state.stalled ? '#f59e0b' : '#a78bfa';
+        drawRoundedRect(ctx, 495, 58, 150, 120, 10, '#111b2e', inferColor, 1.8);
+        ctx.fillStyle = inferColor;
+        ctx.font = 'bold 12px ui-monospace, monospace';
+        ctx.fillText('STAGE 2: INFER', 508, 82);
+        ctx.fillStyle = '#e6edf7';
+        ctx.font = '12px ui-monospace, monospace';
+        ctx.fillText(state.stalled ? 'STALLED (>50ms)' : `TRT/ORT (${state.inferMs}ms)`, 508, 104);
+        ctx.fillStyle = '#8b9bb4';
+        ctx.font = '11px ui-monospace, monospace';
+        ctx.fillText(`Policy: ${state.policy}`, 508, 126);
+        ctx.fillText(`Stale shed: ${state.staleDrops}`, 508, 146);
+
+        // SPSC Ring 2
+        drawRoundedRect(ctx, 745, 78, 110, 80, 10, '#0d1524', '#334155', 1.5);
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = 'bold 11px ui-monospace, monospace';
+        ctx.fillText('SPSC RING 2', 758, 98);
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = '11px ui-monospace, monospace';
+        ctx.fillText(`Depth: ${state.q2.length}`, 758, 120);
+        ctx.fillStyle = '#64748b';
+        ctx.fillText('alignas(128)', 758, 140);
+
+        // Stage 3: Control + Seqlock Gate
+        const ctrlDanger = state.estopLatched || state.lastDispatchMode === 'WATCHDOG_ZERO';
+        const ctrlStroke = ctrlDanger ? '#f43f5e' : '#10b981';
+        drawRoundedRect(ctx, 910, 48, 155, 138, 10, '#111b2e', ctrlStroke, 2.0);
+        ctx.fillStyle = ctrlStroke;
+        ctx.font = 'bold 12px ui-monospace, monospace';
+        ctx.fillText('STAGE 3: CONTROL', 922, 72);
+        ctx.fillStyle = '#e6edf7';
+        ctx.font = '11px ui-monospace, monospace';
+        ctx.fillText('Seqlock Gate', 922, 92);
+        ctx.fillStyle = state.estopLatched ? '#fda4af' : '#6ee7b7';
+        ctx.fillText(state.estopLatched ? 'E-STOP LATCHED' : `Epoch #${state.epoch} OK`, 922, 112);
+        ctx.fillStyle = state.stalled ? '#fcd34d' : '#8b9bb4';
+        ctx.fillText(`Watchdog: ${WATCHDOG_MS} ms`, 922, 132);
+        ctx.fillStyle = ctrlDanger ? '#fda4af' : '#8b9bb4';
+        ctx.fillText(ctrlDanger ? 'FAIL-SAFE ZERO' : '0-lock 1.2 ns', 922, 152);
+
+        // Physical Actuators
+        drawRoundedRect(ctx, 1125, 68, 115, 100, 10, '#0d1524', ctrlStroke, 1.8);
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = 'bold 11px ui-monospace, monospace';
+        ctx.fillText('ACTUATORS', 1142, 90);
+        ctx.fillStyle = ctrlDanger ? '#f43f5e' : '#10b981';
+        ctx.font = 'bold 16px ui-monospace, monospace';
+        ctx.fillText(`${state.currentTorque.toFixed(2)}`, 1146, 122);
+        ctx.fillStyle = '#8b9bb4';
+        ctx.font = '11px ui-monospace, monospace';
+        ctx.fillText('N·m torque', 1144, 144);
+
+        // Animate particles
+        for (let i = state.particles.length - 1; i >= 0; i--) {
+          const p = state.particles[i];
+          if (!state.paused) p.progress += p.speed;
+          if (p.progress >= 1) {
+            state.particles.splice(i, 1);
+            continue;
+          }
+          const x = p.fromX + (p.toX - p.fromX) * p.progress;
+          const y = p.fromY + (p.toY - p.fromY) * p.progress;
+          ctx.beginPath();
+          ctx.arc(x, y, 5, 0, Math.PI * 2);
+          ctx.fillStyle = p.color;
+          ctx.fill();
+          if (p.label) {
+            ctx.fillStyle = p.color;
+            ctx.font = 'bold 10px ui-monospace, monospace';
+            ctx.fillText(p.label, x - 12, y - 9);
+          }
+        }
+      }
+
+      function drawHistogram() {
+        const ctx = histCtx;
+        const W = histCanvas.width;
+        const H = histCanvas.height;
+        ctx.clearRect(0, 0, W, H);
+
+        const pad = { l: 44, r: 16, t: 22, b: 30 };
+        const plotW = W - pad.l - pad.r;
+        const plotH = H - pad.t - pad.b;
+
+        // Dynamic max X: 60 ms in DropOldest nominal/overload, up to 300 ms in Block/FIFO
+        const maxSample = state.e2eSamples.length ? Math.max(...state.e2eSamples) : 40;
+        const maxX = Math.max(40, Math.ceil(maxSample / 20) * 20);
+        const bins = 24;
+        const counts = new Array(bins).fill(0);
+        for (const v of state.e2eSamples) {
+          const idx = Math.min(bins - 1, Math.floor((v / maxX) * bins));
+          counts[idx]++;
+        }
+        const maxC = Math.max(1, ...counts);
+
+        // Axes
+        ctx.strokeStyle = '#24324a';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(pad.l, pad.t);
+        ctx.lineTo(pad.l, H - pad.b);
+        ctx.lineTo(W - pad.r, H - pad.b);
+        ctx.stroke();
+
+        // Bars
+        const barW = plotW / bins;
+        for (let i = 0; i < bins; i++) {
+          const bh = (counts[i] / maxC) * plotH;
+          const x = pad.l + i * barW + 1;
+          const y = H - pad.b - bh;
+          const binMs = ((i + 0.5) / bins) * maxX;
+          ctx.fillStyle = binMs > 50 ? '#f43f5e' : (binMs > 25 ? '#f59e0b' : '#38bdf8');
+          ctx.fillRect(x, y, Math.max(2, barW - 3), bh);
+        }
+
+        // p99 marker
+        if (state.e2eSamples.length > 0) {
+          const p99 = percentile(state.e2eSamples, 99);
+          const px = pad.l + Math.min(1, p99 / maxX) * plotW;
+          ctx.save();
+          ctx.setLineDash([4, 4]);
+          ctx.strokeStyle = '#f43f5e';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(px, pad.t);
+          ctx.lineTo(px, H - pad.b);
+          ctx.stroke();
+          ctx.restore();
+          ctx.fillStyle = '#fda4af';
+          ctx.font = 'bold 11px ui-monospace, monospace';
+          ctx.fillText(`p99: ${p99.toFixed(1)} ms`, Math.min(W - 115, px + 6), pad.t + 12);
+        }
+
+        // X labels
+        ctx.fillStyle = '#8b9bb4';
+        ctx.font = '10px ui-monospace, monospace';
+        for (let t = 0; t <= 4; t++) {
+          const ms = (maxX * t) / 4;
+          const x = pad.l + (plotW * t) / 4;
+          ctx.fillText(`${ms.toFixed(0)}ms`, x - 12, H - 10);
+        }
+      }
+
+      function drawWaveform() {
+        const ctx = waveCtx;
+        const W = waveCanvas.width;
+        const H = waveCanvas.height;
+        ctx.clearRect(0, 0, W, H);
+
+        const pad = { l: 42, r: 14, t: 18, b: 26 };
+        const plotW = W - pad.l - pad.r;
+        const plotH = H - pad.t - pad.b;
+        const midY = pad.t + plotH / 2;
+
+        // Zero torque reference line
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(pad.l, midY);
+        ctx.lineTo(W - pad.r, midY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.fillStyle = '#8b9bb4';
+        ctx.font = '10px ui-monospace, monospace';
+        ctx.fillText('+2.5', 6, pad.t + 8);
+        ctx.fillText(' 0.0', 6, midY + 4);
+        ctx.fillText('-2.5', 6, H - pad.b);
+
+        const hist = state.waveHistory;
+        if (hist.length < 2) return;
+
+        // Queue depth area (violet)
+        ctx.beginPath();
+        for (let i = 0; i < hist.length; i++) {
+          const x = pad.l + (i / 179) * plotW;
+          const y = H - pad.b - (hist[i].qDepth / POOL_SIZE) * plotH;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = 'rgba(167, 139, 250, 0.75)';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        // Actuator torque line (emerald when authorized, rose when zeroed by E-Stop/Watchdog)
+        for (let i = 1; i < hist.length; i++) {
+          const x1 = pad.l + ((i - 1) / 179) * plotW;
+          const y1 = midY - (hist[i - 1].torque / 2.6) * (plotH / 2);
+          const x2 = pad.l + (i / 179) * plotW;
+          const y2 = midY - (hist[i].torque / 2.6) * (plotH / 2);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.strokeStyle = hist[i].mode === 'AUTHORIZED' ? '#10b981' : '#f43f5e';
+          ctx.lineWidth = 2.2;
+          ctx.stroke();
+        }
+      }
+
+      function updateKPIs() {
+        const p50 = percentile(state.e2eSamples, 50);
+        const p95 = percentile(state.e2eSamples, 95);
+        const p99 = percentile(state.e2eSamples, 99);
+
+        document.getElementById('kpiFps').textContent = state.controlledWindow.length.toFixed(1);
+        document.getElementById('kpiP99').textContent = `${p99.toFixed(1)} ms`;
+        document.getElementById('kpiP50').textContent = `p50: ${p50.toFixed(1)} ms | p95: ${p95.toFixed(1)} ms`;
+        document.getElementById('kpiQueue').textContent = `${state.q1.length} / ${POOL_SIZE}`;
+        document.getElementById('kpiStale').textContent = `Stale dropped: ${state.staleDrops}`;
+        document.getElementById('kpiTorque').textContent = `${state.currentTorque.toFixed(2)} N·m`;
+        document.getElementById('kpiUnauth').textContent = state.unauthZeroCmds;
+        document.getElementById('kpiEpoch').textContent = `Fencing Epoch: #${state.epoch}`;
+        document.getElementById('kpiWd').textContent = state.watchdogTrips;
+
+        const p99Card = document.getElementById('kpiP99Card');
+        p99Card.className = 'kpi ' + (p99 > 60 ? 'danger' : (p99 > 28 ? 'warn' : 'ok'));
+
+        const tCard = document.getElementById('kpiTorqueCard');
+        const authSub = document.getElementById('kpiAuthState');
+        if (state.estopLatched) {
+          tCard.className = 'kpi danger';
+          authSub.textContent = 'Seqlock: E-STOP LATCHED (0.0)';
+        } else if (state.lastDispatchMode === 'WATCHDOG_ZERO') {
+          tCard.className = 'kpi warn';
+          authSub.textContent = 'Watchdog: FAIL-SAFE ZERO';
+        } else {
+          tCard.className = 'kpi ok';
+          authSub.textContent = 'Seqlock: AUTHORIZED';
+        }
+
+        document.getElementById('kpiEstopCard').className =
+          'kpi ' + (state.estopLatched ? 'danger' : '');
+        document.getElementById('kpiWdCard').className =
+          'kpi ' + (state.stalled ? 'warn' : '');
+      }
+
+      // Event listeners
+      btnDropOldest.addEventListener('click', () => {
+        state.policy = 'DropOldest';
+        btnDropOldest.classList.add('active');
+        btnBlockFifo.classList.remove('active');
+        state.e2eSamples = [];
+        logEvent('Switched backpressure policy -> DropOldest (freshness-first)', 'info');
+      });
+
+      btnBlockFifo.addEventListener('click', () => {
+        state.policy = 'Block';
+        btnBlockFifo.classList.add('active');
+        btnDropOldest.classList.remove('active');
+        state.e2eSamples = [];
+        logEvent('Switched backpressure policy -> Block / FIFO (head-of-line queue buildup)', 'info');
+      });
+
+      inferSlider.addEventListener('input', () => {
+        state.inferMs = Number(inferSlider.value);
+        inferVal.textContent = `${state.inferMs} ms`;
+        state.e2eSamples = [];
+      });
+
+      btnEstop.addEventListener('click', () => {
+        if (!state.estopLatched) {
+          state.estopLatched = true;
+          state.epoch++;
+          state.currentTorque = 0.0;
+          state.lastDispatchMode = 'ESTOP_ZERO';
+          btnEstop.classList.add('latched');
+          logEvent(`SAFETY E-STOP LATCHED (epoch #${state.epoch}): Seqlock flipped -> dispatching 0.00 N·m fail-safe commands`, 'estop');
+        }
+      });
+
+      btnClearEstop.addEventListener('click', () => {
+        if (state.estopLatched) {
+          state.estopLatched = false;
+          state.epoch++;
+          btnEstop.classList.remove('latched');
+          logEvent(`clear_estop() authenticated -> E-Stop released, operator re-acquired epoch #${state.epoch}`, 'ok');
+        }
+      });
+
+      btnStall.addEventListener('click', () => {
+        state.stalled = !state.stalled;
+        btnStall.classList.toggle('active', state.stalled);
+        btnStall.textContent = state.stalled
+          ? '▶ Resume Inference (Clear Stall)'
+          : '⏱ Inject Inference Stall (Watchdog)';
+        logEvent(
+          state.stalled
+            ? `INJECTED INFERENCE STALL: Stage 2 frozen (watchdog will trip in ${WATCHDOG_MS} ms)`
+            : 'Inference stall cleared -> Stage 2 resumed',
+          state.stalled ? 'watchdog' : 'ok'
+        );
+      });
+
+      btnPause.addEventListener('click', () => {
+        state.paused = !state.paused;
+        btnPause.textContent = state.paused ? '▶ Resume' : '⏸ Pause';
+      });
+
+      btnReset.addEventListener('click', () => {
+        state.simTimeMs = 0;
+        state.nextCaptureMs = 0;
+        state.frameSeq = 0;
+        state.q1 = [];
+        state.q2 = [];
+        state.inferActive = null;
+        state.lastControlFrameMs = 0;
+        state.lastWatchdogTripMs = 0;
+        state.controlledWindow = [];
+        state.e2eSamples = [];
+        state.staleDrops = 0;
+        state.backpressureDrops = 0;
+        state.unauthZeroCmds = 0;
+        state.watchdogTrips = 0;
+        state.waveHistory = [];
+        state.particles = [];
+        state.estopLatched = false;
+        state.stalled = false;
+        btnEstop.classList.remove('latched');
+        btnStall.classList.remove('active');
+        btnStall.textContent = '⏱ Inject Inference Stall (Watchdog)';
+        eventLog.innerHTML = '';
+        logEvent('Pipeline simulator reset (120 FPS capture, 16-slot zero-copy pool, 50 ms watchdog)', 'info');
+      });
+
+      // Main animation loop (real-time 1x speed)
+      let lastRaf = performance.now();
+      logEvent('Pipeline started: 120 FPS capture -> 12 ms simulated TRT overload -> DropOldest active', 'ok');
+
+      function tick(now) {
+        const dt = Math.min(40, now - lastRaf);
+        lastRaf = now;
+        if (!state.paused) {
+          stepSim(dt);
+        }
+        drawPipeline();
+        drawHistogram();
+        drawWaveform();
+        updateKPIs();
+        requestAnimationFrame(tick);
+      }
+
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>
