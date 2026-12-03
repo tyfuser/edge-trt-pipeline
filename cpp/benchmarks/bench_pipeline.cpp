@@ -216,7 +216,7 @@ int main() {
               << "    (5M sustained ops throughput + 200K ping-pong one-way latency)\n\n";
 
     const auto spsc_res = run_queue_bench<SpscRingBuffer<std::uint64_t, 1024>>(
-        "Lock-Free SPSC (alignas 64)",
+        "Lock-Free SPSC (alignas " + std::to_string(kCacheLineSize) + ")",
         []() { return std::make_unique<SpscRingBuffer<std::uint64_t, 1024>>(); });
 
     const auto mutex_res = run_queue_bench<MutexQueue<std::uint64_t>>(

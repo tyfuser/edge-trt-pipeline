@@ -23,11 +23,20 @@ bool ControlLeaseMutex::constant_time_equals(const std::string& a,
 }
 
 void ControlLeaseMutex::expire_if_needed_locked(TimePoint now) noexcept {
-    if (has_holder_ && now >= expires_at_) {
+    if (!has_holder_) {
+        return;
+    }
+    // SafetyEStop is strictly latching: it never auto-expires on TTL and
+    // requires an explicit clear_estop(client_id, auth_token) call to release.
+    if (holder_priority_ == ControlPriority::SafetyEStop) {
+        return;
+    }
+    if (now >= expires_at_) {
         has_holder_ = false;
         holder_id_.clear();
         holder_priority_ = ControlPriority::AutonomousPolicy;
         expires_at_ = TimePoint{};
+        ++current_epoch_;
         ++total_expirations_;
     }
 }
@@ -256,8 +265,12 @@ LeaseResult ControlLeaseMutex::authorize_command(const std::string& client_id,
     }
 
     if (holder_id_ != client_id) {
+        const LeaseStatus denied_status =
+            (holder_priority_ == ControlPriority::SafetyEStop)
+                ? LeaseStatus::DeniedEStopLatched
+                : LeaseStatus::DeniedNotHolder;
         return LeaseResult{
-            LeaseStatus::DeniedNotHolder,
+            denied_status,
             current_epoch_,
             holder_id_,
             holder_priority_,
@@ -314,6 +327,16 @@ LeaseResult ControlLeaseMutex::release(const std::string& client_id,
         };
     }
 
+    if (holder_priority_ == ControlPriority::SafetyEStop) {
+        return LeaseResult{
+            LeaseStatus::DeniedEStopLatched,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
     if (holder_id_ != client_id) {
         return LeaseResult{
             LeaseStatus::DeniedNotHolder,
@@ -339,6 +362,59 @@ LeaseResult ControlLeaseMutex::release(const std::string& client_id,
     holder_id_.clear();
     holder_priority_ = ControlPriority::AutonomousPolicy;
     expires_at_ = TimePoint{};
+    ++current_epoch_;
+    return LeaseResult{
+        LeaseStatus::Released,
+        current_epoch_,
+        holder_id_,
+        holder_priority_,
+        expires_at_,
+    };
+}
+
+LeaseResult ControlLeaseMutex::clear_estop(const std::string& client_id,
+                                           const std::string& auth_token) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const TimePoint now = clock_fn_();
+    expire_if_needed_locked(now);
+
+    const ClientCredential* cred = authenticate_locked(client_id, auth_token);
+    if (cred == nullptr) {
+        return LeaseResult{
+            LeaseStatus::DeniedUnauthorized,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    if (cred->priority != ControlPriority::SafetyEStop) {
+        ++total_auth_rejections_;
+        return LeaseResult{
+            LeaseStatus::DeniedUnauthorized,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    if (!has_holder_ || holder_priority_ != ControlPriority::SafetyEStop) {
+        return LeaseResult{
+            LeaseStatus::DeniedNotHolder,
+            current_epoch_,
+            holder_id_,
+            holder_priority_,
+            expires_at_,
+        };
+    }
+
+    has_holder_ = false;
+    holder_id_.clear();
+    holder_priority_ = ControlPriority::AutonomousPolicy;
+    expires_at_ = TimePoint{};
+    ++current_epoch_;
     return LeaseResult{
         LeaseStatus::Released,
         current_epoch_,
@@ -353,13 +429,17 @@ LeaseMetricsSnapshot ControlLeaseMutex::snapshot() const {
     const TimePoint now = clock_fn_();
 
     LeaseMetricsSnapshot snap{};
-    const bool active = has_holder_ && (now < expires_at_);
+    const bool estop_latched = has_holder_ && (holder_priority_ == ControlPriority::SafetyEStop);
+    const bool active = estop_latched || (has_holder_ && (now < expires_at_));
     snap.has_active_holder = active;
+    snap.estop_latched = estop_latched;
     if (active) {
         snap.active_holder_id = holder_id_;
         snap.active_priority = holder_priority_;
         snap.remaining_ttl_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(expires_at_ - now).count();
+            estop_latched
+                ? -1
+                : std::chrono::duration_cast<std::chrono::milliseconds>(expires_at_ - now).count();
     }
     snap.current_epoch = current_epoch_;
     snap.total_acquisitions = total_acquisitions_;

@@ -28,7 +28,14 @@ enum class LeaseStatus : std::uint8_t {
     DeniedInvalidTtl,
     DeniedNotHolder,
     DeniedStaleEpoch,
+    DeniedEStopLatched,
     Expired
+};
+
+struct LeaseToken {
+    std::string client_id{};
+    std::string auth_token{};
+    std::uint64_t fencing_epoch{0};
 };
 
 struct LeaseResult {
@@ -48,10 +55,11 @@ struct LeaseResult {
 
 struct LeaseMetricsSnapshot {
     bool has_active_holder{false};
+    bool estop_latched{false};
     std::string active_holder_id{};
     ControlPriority active_priority{ControlPriority::AutonomousPolicy};
     std::uint64_t current_epoch{0};
-    std::int64_t remaining_ttl_ms{0};
+    std::int64_t remaining_ttl_ms{0};  // -1 when SafetyEStop is latched
 
     std::uint64_t total_acquisitions{0};
     std::uint64_t total_renewals{0};
@@ -114,10 +122,14 @@ public:
                                   const std::string& auth_token,
                                   std::uint64_t fencing_epoch);
 
-    /// Explicitly relinquish control authority.
+    /// Explicitly relinquish control authority (cannot release a latched SafetyEStop).
     LeaseResult release(const std::string& client_id,
                         const std::string& auth_token,
                         std::uint64_t expected_epoch);
+
+    /// Explicitly clear a latched SafetyEStop (requires an authenticated SafetyEStop client).
+    LeaseResult clear_estop(const std::string& client_id,
+                            const std::string& auth_token);
 
     /// Thread-safe telemetry snapshot of current lease state and counters.
     LeaseMetricsSnapshot snapshot() const;

@@ -33,10 +33,10 @@ flowchart LR
     subgraph Pool["Zero-Copy Pre-Allocated FrameSlot Pool (Fixed N Slots, 0 Hot-Path Allocations)"]
         direction LR
         S1["Stage 1: Capture & Preproc<br/>(60 / 120 FPS Pacing)"]
-        Q1[["Lock-Free SPSC Ring<br/>alignas(64) · acquire/release"]]
+        Q1[["Lock-Free SPSC Ring<br/>alignas(kCacheLineSize)<br/>128B ARM64 / 64B x86_64"]]
         S2["Stage 2: Async TRT / ONNX<br/>Backend (DropOldest / DropNewest)"]
-        Q2[["Lock-Free SPSC Ring<br/>alignas(64) · acquire/release"]]
-        S3["Stage 3: Control Loop<br/>(Actuator Command + Histograms)"]
+        Q2[["Lock-Free SPSC Ring<br/>alignas(kCacheLineSize)<br/>128B ARM64 / 64B x86_64"]]
+        S3["Stage 3: Control Loop<br/>(authorize_command · Safe-Zero on Deny<br/>+ Lock-Free Atomic Histograms)"]
 
         S1 --> Q1 --> S2 --> Q2 --> S3
         S2 -. "SPSC free-slot return (stale)" .-> S1
@@ -44,7 +44,7 @@ flowchart LR
     end
 
     subgraph Auth["Multi-Client Control-Authority Gate"]
-        OP1["SafetyEStop (P100)"]
+        OP1["SafetyEStop (P100 · Latching)<br/>Explicit clear_estop() Required"]
         OP2["LocalTeleop (P40)"]
         OP3["CloudVLA (P20)"]
         LM["ControlLeaseMutex<br/>Token Auth · Monotonic TTL<br/>Priority Preemption · 64-bit Fencing Epoch"]
@@ -54,7 +54,7 @@ flowchart LR
         OP3 --> LM
     end
 
-    LM -->|"Authorized Epoch Only"| S3
+    LM -->|"Per-Frame authorize_command()<br/>Deny/E-Stop -> Zero Output + unauthorized_drops_"| S3
 ```
 
 ---
@@ -63,9 +63,9 @@ flowchart LR
 
 | Component | Files | Key Systems Engineering Properties |
 |---|---|---|
-| **Lock-Free SPSC Ring Buffer** | [`spsc_ring_buffer.hpp`](cpp/include/spsc_ring_buffer.hpp) | Cache-line-aligned (`alignas(64)`) producer/consumer states; zero mutexes; strict `memory_order_acquire`/`release`; cached remote indices to avoid cross-core cache-line bouncing; power-of-2 bitmask indexing. |
-| **Control-Authority Lease Mutex** | [`control_lease_mutex.hpp`](cpp/include/control_lease_mutex.hpp), [`control_lease_mutex.cpp`](cpp/src/control_lease_mutex.cpp) | Eliminates concurrent multi-operator command races via constant-time token auth, monotonic `steady_clock` TTL leases, heartbeat renewal, strict priority preemption (`SafetyEStop > LocalTeleop > RemoteTeleop > CloudVLA > AutonomousPolicy`), and monotonic 64-bit fencing epochs. |
-| **3-Stage Async Edge Pipeline** | [`async_pipeline.hpp`](cpp/include/async_pipeline.hpp), [`async_pipeline.cpp`](cpp/src/async_pipeline.cpp) | `Capture -> Async TRT/ONNX -> Control` connected exclusively by lock-free SPSC rings (including separate SPSC free-slot return channels); zero-copy pre-allocated `FrameSlot` pool; `DropOldest` freshness-first backpressure; O(1) zero-allocation microsecond latency histograms (`p50 / p95 / p99 / p99.9`). |
+| **Lock-Free SPSC Ring Buffer** | [`spsc_ring_buffer.hpp`](cpp/include/spsc_ring_buffer.hpp) | Cache-line-aligned (`alignas(kCacheLineSize)`: `128B` on ARM64 / Apple Silicon, `64B` on x86_64) producer/consumer states; zero mutexes; strict `memory_order_acquire`/`release`; cached remote indices to avoid cross-core cache-line bouncing; power-of-2 bitmask indexing. |
+| **Control-Authority Lease Mutex** | [`control_lease_mutex.hpp`](cpp/include/control_lease_mutex.hpp), [`control_lease_mutex.cpp`](cpp/src/control_lease_mutex.cpp) | Eliminates concurrent multi-operator command races via constant-time token auth, monotonic `steady_clock` TTL leases, heartbeat renewal, strict priority preemption (`SafetyEStop > LocalTeleop > RemoteTeleop > CloudVLA > AutonomousPolicy`), strictly latching `SafetyEStop` (never auto-expires; requires explicit `clear_estop()`), and monotonic 64-bit fencing epochs incremented on every acquisition, preemption, expiry, and release. |
+| **3-Stage Async Edge Pipeline** | [`async_pipeline.hpp`](cpp/include/async_pipeline.hpp), [`async_pipeline.cpp`](cpp/src/async_pipeline.cpp) | `Capture -> Async TRT/ONNX -> Control` connected exclusively by lock-free SPSC rings (including separate SPSC free-slot return channels); zero-copy pre-allocated `FrameSlot` pool; wired `ControlLeaseMutex` per-frame gate in `control_loop()` (zeroing actuator output and incrementing `unauthorized_drops_` on deny or E-Stop); `DropOldest` freshness-first backpressure; lock-free atomic latency histograms (`p50 / p95 / p99 / p99.9`); atomic `start()`/`stop()` lifecycle state machine. |
 
 ---
 
@@ -78,7 +78,7 @@ Measured on **Apple M4 (10-core ARM64)**, **Apple Clang 21.0.0**, compiled with 
 
 | Queue Implementation | Throughput (M ops/s) | ns / op | p50 (ns) | p95 (ns) | p99 (ns) | p99.9 (ns) |
 |---|---:|---:|---:|---:|---:|---:|
-| **Lock-Free SPSC (`alignas(64)`)** | **318.25** | **3.1** | **41.5** | **62.5** | **62.5** | **229.0** |
+| **Lock-Free SPSC (`alignas(128)` ARM64 / `alignas(64)` x86_64)** | **318.25** | **3.1** | **41.5** | **62.5** | **62.5** | **229.0** |
 | `std::mutex + std::deque` | 8.67 | 115.4 | 250.0 | 2,896.0 | 4,937.5 | 15,667.0 |
 
 > **36.73× higher throughput** and **79.00× lower p99 transfer latency** (68.4× lower p99.9) with zero lock contention.
@@ -130,13 +130,15 @@ docker run --rm edge-trt-pipeline
 
 ## Verification & Stress Tests
 
-`make test` executes 6 deterministic & multi-threaded stress suites in [`cpp/tests/test_pipeline.cpp`](cpp/tests/test_pipeline.cpp):
-1. `test_spsc_basic_and_move_only` — boundary conditions, multi-cycle wraparound, `alignof >= 64`, move-only `std::unique_ptr` support.
+`make test` executes 8 deterministic & multi-threaded stress suites in [`cpp/tests/test_pipeline.cpp`](cpp/tests/test_pipeline.cpp):
+1. `test_spsc_basic_and_move_only` — boundary conditions, multi-cycle wraparound, `alignof >= kCacheLineSize` (`128B` ARM64 / `64B` x86_64), move-only `std::unique_ptr` support.
 2. `test_spsc_1m_lockfree_integrity` — 1,000,000 cross-thread sequential transfers verifying zero loss, duplication, or reordering.
-3. `test_lease_auth_ttl_and_renewal` — token rejection, TTL bounds, heartbeat renewal, deterministic TTL expiry, stale fencing epoch rejection.
-4. `test_lease_preemption_and_concurrency` — strict priority preemption (`SafetyEStop` > `LocalTeleop` > `CloudVLA`) + 8-thread contention stress test.
-5. `test_pipeline_e2e_zero_leak_and_latency` — 120 FPS end-to-end run asserting monotonic frame ordering, 100% `FrameSlot` conservation (`16/16` reclaimed, zero leaks), and histogram invariants.
-6. `test_pipeline_drop_oldest_backpressure` — overload test confirming stale frame shedding, bounded E2E p99, and zero slot leaks.
+3. `test_lease_auth_ttl_and_renewal` — token rejection, TTL bounds, heartbeat renewal, deterministic TTL expiry with epoch increment, explicit release with epoch increment, and stale fencing epoch rejection.
+4. `test_lease_estop_latching_and_clear` — verifies `SafetyEStop` is strictly latching (survives past TTL, blocks `release()` and lower-priority clients, requires explicit `clear_estop()` by an authenticated `SafetyEStop` client).
+5. `test_lease_preemption_and_concurrency` — strict priority preemption (`SafetyEStop` > `LocalTeleop` > `CloudVLA`) + 8-thread contention stress test.
+6. `test_pipeline_e2e_zero_leak_and_latency` — 120 FPS end-to-end run asserting monotonic frame ordering, 100% `FrameSlot` conservation (`16/16` reclaimed, zero leaks), and histogram invariants.
+7. `test_pipeline_drop_oldest_backpressure` — overload test confirming stale frame shedding, bounded E2E p99, and zero slot leaks.
+8. `test_pipeline_lease_authorization_and_estop` — end-to-end wired `ControlLeaseMutex` authorization in `control_loop()`, safe-zeroing and `unauthorized_drops_` under latched `SafetyEStop`, concurrent live `metrics()`/`available_free_slots()`, and concurrent `stop()` lifecycle safety.
 
 ---
 

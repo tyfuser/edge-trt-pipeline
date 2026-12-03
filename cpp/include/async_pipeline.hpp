@@ -1,5 +1,6 @@
 #pragma once
 
+#include "control_lease_mutex.hpp"
 #include "spsc_ring_buffer.hpp"
 
 #include <array>
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -35,6 +37,8 @@ struct LatencySummary {
 /**
  * @brief O(1) zero-allocation two-tier microsecond latency histogram.
  *
+ * Lock-free for single-writer (`record_us`) and concurrent readers (`summarize`).
+ *
  * Resolution:
  *  - [0, 10,000) us    : 1 us exact buckets  (10,000 buckets)
  *  - [10,000, 100,000) : 10 us exact buckets (9,000 buckets)
@@ -47,19 +51,19 @@ public:
     static constexpr std::size_t kTotalBuckets = kFineBuckets + kCoarseBuckets + 1;
 
     LatencyHistogram();
+    LatencyHistogram(const LatencyHistogram&) = delete;
+    LatencyHistogram& operator=(const LatencyHistogram&) = delete;
 
     void reset() noexcept;
     void record_us(double us) noexcept;
     LatencySummary summarize() const noexcept;
 
 private:
-    double percentile_us(double p) const noexcept;
-
-    std::vector<std::uint64_t> buckets_;
-    std::uint64_t count_{0};
-    double sum_us_{0.0};
-    double min_us_{0.0};
-    double max_us_{0.0};
+    std::unique_ptr<std::atomic<std::uint64_t>[]> buckets_;
+    std::atomic<std::uint64_t> count_{0};
+    std::atomic<double> sum_us_{0.0};
+    std::atomic<double> min_us_{0.0};
+    std::atomic<double> max_us_{0.0};
 };
 
 struct FrameSlot {
@@ -80,6 +84,7 @@ struct FrameSlot {
     /// Inferred robot action vector (e.g., 7-DoF arm + gripper + base twist).
     std::array<float, 16> action_output{};
     std::size_t action_dim{0};
+    bool authorized{true};
 };
 
 /// Pluggable edge inference backend interface (TensorRT / ONNX Runtime / Mock).
@@ -126,6 +131,7 @@ struct PipelineMetrics {
     std::uint64_t controlled_frames{0};
     std::uint64_t dropped_backpressure_frames{0};
     std::uint64_t dropped_stale_frames{0};
+    std::uint64_t unauthorized_drops{0};
     double elapsed_sec{0.0};
     double effective_fps{0.0};
     double frame_drop_rate{0.0};  // in [0.0, 1.0]
@@ -141,12 +147,16 @@ struct PipelineMetrics {
  *
  * Architecture:
  *   [Capture & Preproc] --(SPSC)--> [Async TRT/ONNX Backend] --(SPSC)--> [Control Loop]
- *           ^                                  |                              |
- *           +------(SPSC free-slot return)-----+-----(SPSC free-slot return)--+
+ *           ^                                  |                              ^  |
+ *           +------(SPSC free-slot return)-----+-----(SPSC free-slot return)--|--+
+ *                                                                             |
+ *                                             [ControlLeaseMutex (Optional Auth Gate)]
  *
  * Properties:
  *  - Every inter-stage and recycle channel is a strictly lock-free SPSC ring buffer.
- *  - Zero mutexes and zero heap allocations in the hot path after start().
+ *  - Zero heap allocations in the hot path after start().
+ *  - Optional per-frame ControlLeaseMutex authorization in control_loop(): unauthorized
+ *    or E-Stop-latched frames zero actuator output and increment unauthorized_drops_.
  *  - Pre-allocated zero-copy FrameSlot pool with strict slot conservation.
  *  - Supports DropOldest (freshness-first robotics) and DropNewest backpressure.
  */
@@ -157,13 +167,18 @@ public:
 
     AsyncPipeline(const PipelineConfig& config,
                   std::shared_ptr<IInferenceBackend> backend,
-                  ControlCallback control_cb = nullptr);
+                  ControlCallback control_cb = nullptr,
+                  ControlLeaseMutex* lease_mutex = nullptr,
+                  LeaseToken lease_token = {});
     ~AsyncPipeline();
 
     AsyncPipeline(const AsyncPipeline&) = delete;
     AsyncPipeline& operator=(const AsyncPipeline&) = delete;
 
-    /// Start all 3 pipeline threads.
+    /// Update the active lease token used by control_loop() (thread-safe).
+    void set_lease_token(LeaseToken token);
+
+    /// Start all 3 pipeline threads (guarded by atomic lifecycle state machine).
     bool start();
 
     /// Stop capture, drain in-flight slots, join all threads, and reclaim pool.
@@ -172,33 +187,49 @@ public:
     /// Block until max_frames are captured (if max_frames > 0), then stop().
     void wait_until_complete();
 
-    bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
+    bool is_running() const noexcept {
+        return state_.load(std::memory_order_acquire) == LifecycleState::Running;
+    }
 
-    /// Number of free slots currently accounted for (equals pool_size after stop()).
+    /// Number of free slots currently accounted for (thread-safe; equals pool_size after stop()).
     std::size_t available_free_slots() const noexcept;
 
-    /// Full latency histograms & throughput telemetry (call after stop()).
+    /// Full latency histograms & throughput telemetry (safe to call while running or after stop()).
     PipelineMetrics metrics() const;
 
 private:
+    enum class LifecycleState : std::uint8_t {
+        Stopped = 0,
+        Starting = 1,
+        Running = 2,
+        Stopping = 3
+    };
+
     void capture_loop();
     void infer_loop();
     void control_loop();
     void reclaim_returned_slots_capture_only() noexcept;
     static void precise_wait_until(FrameSlot::TimePoint target) noexcept;
+    static std::int64_t steady_now_ns() noexcept;
 
     PipelineConfig config_;
     std::shared_ptr<IInferenceBackend> backend_;
     ControlCallback control_cb_;
 
+    ControlLeaseMutex* lease_mutex_{nullptr};
+    mutable std::mutex lease_token_mu_;
+    LeaseToken lease_token_{};
+
     std::vector<FrameSlot> frame_pool_;
     std::vector<std::uint32_t> local_free_slots_;
+    std::atomic<std::size_t> free_slot_count_{0};
 
     SpscRingBuffer<std::uint32_t, kQueueCapacity> capture_to_infer_;
     SpscRingBuffer<std::uint32_t, kQueueCapacity> infer_to_control_;
     SpscRingBuffer<std::uint32_t, kQueueCapacity> infer_to_capture_free_;
     SpscRingBuffer<std::uint32_t, kQueueCapacity> control_to_capture_free_;
 
+    std::atomic<LifecycleState> state_{LifecycleState::Stopped};
     std::atomic<bool> running_{false};
     std::atomic<bool> capture_done_{false};
     std::atomic<bool> infer_done_{false};
@@ -207,16 +238,17 @@ private:
     std::thread infer_thread_;
     std::thread control_thread_;
 
-    FrameSlot::TimePoint start_time_{};
-    FrameSlot::TimePoint end_time_{};
+    std::atomic<std::int64_t> start_time_ns_{0};
+    std::atomic<std::int64_t> end_time_ns_{0};
 
     std::atomic<std::uint64_t> captured_frames_{0};
     std::atomic<std::uint64_t> inferred_frames_{0};
     std::atomic<std::uint64_t> controlled_frames_{0};
     std::atomic<std::uint64_t> dropped_backpressure_frames_{0};
     std::atomic<std::uint64_t> dropped_stale_frames_{0};
+    std::atomic<std::uint64_t> unauthorized_drops_{0};
 
-    // Each histogram is written exclusively by a single pipeline thread.
+    // Each histogram is written exclusively by a single pipeline thread and read atomically.
     LatencyHistogram queue_delay_hist_;
     LatencyHistogram inference_hist_;
     LatencyHistogram control_hist_;

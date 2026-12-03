@@ -19,33 +19,38 @@ inline double duration_us(FrameSlot::TimePoint start, FrameSlot::TimePoint end) 
 // LatencyHistogram
 // ============================================================================
 
-LatencyHistogram::LatencyHistogram() : buckets_(kTotalBuckets, 0) {}
+LatencyHistogram::LatencyHistogram()
+    : buckets_(std::make_unique<std::atomic<std::uint64_t>[]>(kTotalBuckets)) {
+    reset();
+}
 
 void LatencyHistogram::reset() noexcept {
-    std::fill(buckets_.begin(), buckets_.end(), 0);
-    count_ = 0;
-    sum_us_ = 0.0;
-    min_us_ = 0.0;
-    max_us_ = 0.0;
+    for (std::size_t i = 0; i < kTotalBuckets; ++i) {
+        buckets_[i].store(0, std::memory_order_relaxed);
+    }
+    count_.store(0, std::memory_order_relaxed);
+    sum_us_.store(0.0, std::memory_order_relaxed);
+    min_us_.store(0.0, std::memory_order_relaxed);
+    max_us_.store(0.0, std::memory_order_relaxed);
 }
 
 void LatencyHistogram::record_us(double us) noexcept {
     if (us < 0.0) {
         us = 0.0;
     }
-    if (count_ == 0) {
-        min_us_ = us;
-        max_us_ = us;
+    const std::uint64_t prev_count = count_.load(std::memory_order_relaxed);
+    if (prev_count == 0) {
+        min_us_.store(us, std::memory_order_relaxed);
+        max_us_.store(us, std::memory_order_relaxed);
     } else {
-        if (us < min_us_) {
-            min_us_ = us;
+        if (us < min_us_.load(std::memory_order_relaxed)) {
+            min_us_.store(us, std::memory_order_relaxed);
         }
-        if (us > max_us_) {
-            max_us_ = us;
+        if (us > max_us_.load(std::memory_order_relaxed)) {
+            max_us_.store(us, std::memory_order_relaxed);
         }
     }
-    ++count_;
-    sum_us_ += us;
+    sum_us_.store(sum_us_.load(std::memory_order_relaxed) + us, std::memory_order_relaxed);
 
     std::size_t idx = kTotalBuckets - 1;
     if (us < static_cast<double>(kFineBuckets)) {
@@ -54,47 +59,81 @@ void LatencyHistogram::record_us(double us) noexcept {
         const std::size_t coarse = static_cast<std::size_t>((us - 10000.0) / 10.0);
         idx = kFineBuckets + std::min(coarse, kCoarseBuckets - 1);
     }
-    ++buckets_[idx];
-}
-
-double LatencyHistogram::percentile_us(double p) const noexcept {
-    if (count_ == 0) {
-        return 0.0;
-    }
-    const double rank = std::ceil((p / 100.0) * static_cast<double>(count_));
-    const std::uint64_t target = std::max<std::uint64_t>(1, static_cast<std::uint64_t>(rank));
-
-    std::uint64_t cumulative = 0;
-    for (std::size_t i = 0; i < kTotalBuckets; ++i) {
-        cumulative += buckets_[i];
-        if (cumulative >= target) {
-            double val = 0.0;
-            if (i < kFineBuckets) {
-                val = static_cast<double>(i);
-            } else if (i < kFineBuckets + kCoarseBuckets) {
-                val = 10000.0 + static_cast<double>(i - kFineBuckets) * 10.0;
-            } else {
-                val = max_us_;
-            }
-            return std::clamp(val, min_us_, max_us_);
-        }
-    }
-    return max_us_;
+    buckets_[idx].fetch_add(1, std::memory_order_relaxed);
+    count_.store(prev_count + 1, std::memory_order_release);
 }
 
 LatencySummary LatencyHistogram::summarize() const noexcept {
     LatencySummary s{};
-    s.count = count_;
-    if (count_ == 0) {
+    const std::uint64_t c = count_.load(std::memory_order_acquire);
+    if (c == 0) {
         return s;
     }
-    s.min_us = min_us_;
-    s.mean_us = sum_us_ / static_cast<double>(count_);
-    s.p50_us = percentile_us(50.0);
-    s.p95_us = percentile_us(95.0);
-    s.p99_us = percentile_us(99.0);
-    s.p999_us = percentile_us(99.9);
-    s.max_us = max_us_;
+    const double min_v = min_us_.load(std::memory_order_relaxed);
+    const double max_v = max_us_.load(std::memory_order_relaxed);
+    const double sum_v = sum_us_.load(std::memory_order_relaxed);
+
+    auto target_for = [c](double p) -> std::uint64_t {
+        const double rank = std::ceil((p / 100.0) * static_cast<double>(c));
+        return std::max<std::uint64_t>(1, static_cast<std::uint64_t>(rank));
+    };
+
+    const std::uint64_t t50 = target_for(50.0);
+    const std::uint64_t t95 = target_for(95.0);
+    const std::uint64_t t99 = target_for(99.0);
+    const std::uint64_t t999 = target_for(99.9);
+
+    auto bucket_val = [min_v, max_v](std::size_t i) -> double {
+        double val = 0.0;
+        if (i < kFineBuckets) {
+            val = static_cast<double>(i);
+        } else if (i < kFineBuckets + kCoarseBuckets) {
+            val = 10000.0 + static_cast<double>(i - kFineBuckets) * 10.0;
+        } else {
+            val = max_v;
+        }
+        return std::clamp(val, min_v, max_v);
+    };
+
+    bool found50 = false;
+    bool found95 = false;
+    bool found99 = false;
+    bool found999 = false;
+    double p50 = max_v;
+    double p95 = max_v;
+    double p99 = max_v;
+    double p999 = max_v;
+
+    std::uint64_t cumulative = 0;
+    for (std::size_t i = 0; i < kTotalBuckets; ++i) {
+        cumulative += buckets_[i].load(std::memory_order_relaxed);
+        if (!found50 && cumulative >= t50) {
+            p50 = bucket_val(i);
+            found50 = true;
+        }
+        if (!found95 && cumulative >= t95) {
+            p95 = bucket_val(i);
+            found95 = true;
+        }
+        if (!found99 && cumulative >= t99) {
+            p99 = bucket_val(i);
+            found99 = true;
+        }
+        if (!found999 && cumulative >= t999) {
+            p999 = bucket_val(i);
+            found999 = true;
+            break;
+        }
+    }
+
+    s.count = c;
+    s.min_us = min_v;
+    s.mean_us = sum_v / static_cast<double>(c);
+    s.p50_us = p50;
+    s.p95_us = p95;
+    s.p99_us = p99;
+    s.p999_us = p999;
+    s.max_us = max_v;
     return s;
 }
 
@@ -149,12 +188,22 @@ bool MockTensorRTBackend::infer(const FrameSlot& input,
 // AsyncPipeline
 // ============================================================================
 
+std::int64_t AsyncPipeline::steady_now_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               FrameSlot::Clock::now().time_since_epoch())
+        .count();
+}
+
 AsyncPipeline::AsyncPipeline(const PipelineConfig& config,
                              std::shared_ptr<IInferenceBackend> backend,
-                             ControlCallback control_cb)
+                             ControlCallback control_cb,
+                             ControlLeaseMutex* lease_mutex,
+                             LeaseToken lease_token)
     : config_(config),
       backend_(std::move(backend)),
-      control_cb_(std::move(control_cb)) {
+      control_cb_(std::move(control_cb)),
+      lease_mutex_(lease_mutex),
+      lease_token_(std::move(lease_token)) {
     if (!backend_) {
         throw std::invalid_argument("AsyncPipeline requires a non-null IInferenceBackend");
     }
@@ -172,10 +221,16 @@ AsyncPipeline::AsyncPipeline(const PipelineConfig& config,
         frame_pool_[i].tensor_buffer.assign(config_.input_elements, 0.0f);
         local_free_slots_.push_back(static_cast<std::uint32_t>(i));
     }
+    free_slot_count_.store(config_.pool_size, std::memory_order_release);
 }
 
 AsyncPipeline::~AsyncPipeline() {
     stop();
+}
+
+void AsyncPipeline::set_lease_token(LeaseToken token) {
+    std::lock_guard<std::mutex> lock(lease_token_mu_);
+    lease_token_ = std::move(token);
 }
 
 void AsyncPipeline::precise_wait_until(FrameSlot::TimePoint target) noexcept {
@@ -203,8 +258,9 @@ void AsyncPipeline::reclaim_returned_slots_capture_only() noexcept {
 }
 
 bool AsyncPipeline::start() {
-    bool expected = false;
-    if (!running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    LifecycleState expected = LifecycleState::Stopped;
+    if (!state_.compare_exchange_strong(
+            expected, LifecycleState::Starting, std::memory_order_acq_rel)) {
         return false;
     }
 
@@ -216,23 +272,67 @@ bool AsyncPipeline::start() {
     controlled_frames_.store(0, std::memory_order_relaxed);
     dropped_backpressure_frames_.store(0, std::memory_order_relaxed);
     dropped_stale_frames_.store(0, std::memory_order_relaxed);
+    unauthorized_drops_.store(0, std::memory_order_relaxed);
 
     queue_delay_hist_.reset();
     inference_hist_.reset();
     control_hist_.reset();
     e2e_hist_.reset();
 
-    start_time_ = FrameSlot::Clock::now();
-    end_time_ = start_time_;
+    const std::int64_t now_ns = steady_now_ns();
+    start_time_ns_.store(now_ns, std::memory_order_release);
+    end_time_ns_.store(now_ns, std::memory_order_release);
 
-    // Start downstream stages first so they are ready before frame 0 arrives.
-    control_thread_ = std::thread(&AsyncPipeline::control_loop, this);
-    infer_thread_ = std::thread(&AsyncPipeline::infer_loop, this);
-    capture_thread_ = std::thread(&AsyncPipeline::capture_loop, this);
+    running_.store(true, std::memory_order_release);
+
+    try {
+        // Start downstream stages first so they are ready before frame 0 arrives.
+        control_thread_ = std::thread(&AsyncPipeline::control_loop, this);
+        infer_thread_ = std::thread(&AsyncPipeline::infer_loop, this);
+        capture_thread_ = std::thread(&AsyncPipeline::capture_loop, this);
+    } catch (...) {
+        running_.store(false, std::memory_order_release);
+        if (capture_thread_.joinable()) {
+            capture_thread_.join();
+        }
+        capture_done_.store(true, std::memory_order_release);
+        if (infer_thread_.joinable()) {
+            infer_thread_.join();
+        }
+        infer_done_.store(true, std::memory_order_release);
+        if (control_thread_.joinable()) {
+            control_thread_.join();
+        }
+        state_.store(LifecycleState::Stopped, std::memory_order_release);
+        throw;
+    }
+
+    state_.store(LifecycleState::Running, std::memory_order_release);
     return true;
 }
 
 void AsyncPipeline::stop() {
+    while (true) {
+        LifecycleState cur = state_.load(std::memory_order_acquire);
+        if (cur == LifecycleState::Stopped) {
+            return;
+        }
+        if (cur == LifecycleState::Starting) {
+            // Wait for concurrent start() to finish launching threads before joining.
+            std::this_thread::yield();
+            continue;
+        }
+        if (cur == LifecycleState::Stopping) {
+            // Another thread is already stopping; wait until fully stopped.
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            continue;
+        }
+        if (state_.compare_exchange_strong(
+                cur, LifecycleState::Stopping, std::memory_order_acq_rel)) {
+            break;
+        }
+    }
+
     running_.store(false, std::memory_order_release);
 
     if (capture_thread_.joinable()) {
@@ -249,21 +349,27 @@ void AsyncPipeline::stop() {
         control_thread_.join();
     }
 
-    end_time_ = FrameSlot::Clock::now();
+    end_time_ns_.store(steady_now_ns(), std::memory_order_release);
     reclaim_returned_slots_capture_only();
+    state_.store(LifecycleState::Stopped, std::memory_order_release);
 }
 
 void AsyncPipeline::wait_until_complete() {
-    if (capture_thread_.joinable()) {
-        capture_thread_.join();
+    while (true) {
+        const LifecycleState cur = state_.load(std::memory_order_acquire);
+        if (cur == LifecycleState::Stopped || cur == LifecycleState::Stopping) {
+            break;
+        }
+        if (cur == LifecycleState::Running && capture_done_.load(std::memory_order_acquire)) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
     stop();
 }
 
 std::size_t AsyncPipeline::available_free_slots() const noexcept {
-    return local_free_slots_.size() +
-           infer_to_capture_free_.size_approx() +
-           control_to_capture_free_.size_approx();
+    return free_slot_count_.load(std::memory_order_acquire);
 }
 
 void AsyncPipeline::capture_loop() {
@@ -299,6 +405,7 @@ void AsyncPipeline::capture_loop() {
             }
 
             if (capture_to_infer_.try_push(slot_id)) {
+                free_slot_count_.fetch_sub(1, std::memory_order_release);
                 captured_frames_.fetch_add(1, std::memory_order_relaxed);
             } else {
                 local_free_slots_.push_back(slot_id);
@@ -346,6 +453,7 @@ void AsyncPipeline::infer_loop() {
                 while (!infer_to_capture_free_.try_push(slot_id)) {
                     std::this_thread::yield();
                 }
+                free_slot_count_.fetch_add(1, std::memory_order_release);
                 dropped_stale_frames_.fetch_add(1, std::memory_order_relaxed);
                 slot_id = newer_slot;
             }
@@ -363,6 +471,7 @@ void AsyncPipeline::infer_loop() {
             while (!infer_to_capture_free_.try_push(slot_id)) {
                 std::this_thread::yield();
             }
+            free_slot_count_.fetch_add(1, std::memory_order_release);
             continue;
         }
 
@@ -372,6 +481,7 @@ void AsyncPipeline::infer_loop() {
             while (!infer_to_capture_free_.try_push(slot_id)) {
                 std::this_thread::yield();
             }
+            free_slot_count_.fetch_add(1, std::memory_order_release);
             dropped_backpressure_frames_.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -400,23 +510,47 @@ void AsyncPipeline::control_loop() {
         FrameSlot& slot = frame_pool_[slot_id];
         const auto ctrl_start = FrameSlot::Clock::now();
 
-        if (control_cb_) {
-            control_cb_(slot);
+        bool authorized = true;
+        if (lease_mutex_ != nullptr) {
+            LeaseToken tok;
+            {
+                std::lock_guard<std::mutex> lock(lease_token_mu_);
+                tok = lease_token_;
+            }
+            const LeaseResult auth =
+                lease_mutex_->authorize_command(tok.client_id, tok.auth_token, tok.fencing_epoch);
+            if (!auth.ok() || auth.holder_priority == ControlPriority::SafetyEStop) {
+                authorized = false;
+            }
         }
 
-        if (config_.simulated_control_us > 0) {
-            precise_wait_until(ctrl_start + std::chrono::microseconds(config_.simulated_control_us));
+        slot.authorized = authorized;
+        if (!authorized) {
+            // Fail-safe: zero actuator output and hold safe state; drop unauthorized frame.
+            slot.action_output.fill(0.0f);
+            unauthorized_drops_.fetch_add(1, std::memory_order_relaxed);
+            slot.control_end_ts = FrameSlot::Clock::now();
+        } else {
+            if (control_cb_) {
+                control_cb_(slot);
+            }
+
+            if (config_.simulated_control_us > 0) {
+                precise_wait_until(ctrl_start +
+                                   std::chrono::microseconds(config_.simulated_control_us));
+            }
+
+            slot.control_end_ts = FrameSlot::Clock::now();
+            control_hist_.record_us(duration_us(ctrl_start, slot.control_end_ts));
+            e2e_hist_.record_us(duration_us(slot.capture_ts, slot.control_end_ts));
+
+            controlled_frames_.fetch_add(1, std::memory_order_relaxed);
         }
-
-        slot.control_end_ts = FrameSlot::Clock::now();
-        control_hist_.record_us(duration_us(ctrl_start, slot.control_end_ts));
-        e2e_hist_.record_us(duration_us(slot.capture_ts, slot.control_end_ts));
-
-        controlled_frames_.fetch_add(1, std::memory_order_relaxed);
 
         while (!control_to_capture_free_.try_push(slot_id)) {
             std::this_thread::yield();
         }
+        free_slot_count_.fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -428,11 +562,15 @@ PipelineMetrics AsyncPipeline::metrics() const {
     m.dropped_backpressure_frames =
         dropped_backpressure_frames_.load(std::memory_order_acquire);
     m.dropped_stale_frames = dropped_stale_frames_.load(std::memory_order_acquire);
+    m.unauthorized_drops = unauthorized_drops_.load(std::memory_order_acquire);
 
-    const auto finish = running_.load(std::memory_order_acquire)
-                            ? FrameSlot::Clock::now()
-                            : end_time_;
-    m.elapsed_sec = std::chrono::duration<double>(finish - start_time_).count();
+    const std::int64_t start_ns = start_time_ns_.load(std::memory_order_acquire);
+    const std::int64_t finish_ns =
+        (state_.load(std::memory_order_acquire) == LifecycleState::Running)
+            ? steady_now_ns()
+            : end_time_ns_.load(std::memory_order_acquire);
+    m.elapsed_sec =
+        (finish_ns > start_ns) ? (static_cast<double>(finish_ns - start_ns) * 1e-9) : 0.0;
     if (m.elapsed_sec > 0.0) {
         m.effective_fps = static_cast<double>(m.controlled_frames) / m.elapsed_sec;
     }

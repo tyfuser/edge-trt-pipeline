@@ -155,19 +155,30 @@ void test_lease_auth_ttl_and_renewal() {
     fake_now += std::chrono::milliseconds{150};
     EXPECT_TRUE(lease.authorize_command("cloud_vla", "tok_vla_secret", acq.fencing_epoch).ok());
 
-    // Advance past TTL -> lease expires.
+    // Advance past TTL -> lease expires and increments fencing epoch.
     fake_now += std::chrono::milliseconds{100};
     auto expired_cmd = lease.authorize_command("cloud_vla", "tok_vla_secret", acq.fencing_epoch);
     EXPECT_EQ(expired_cmd.status, LeaseStatus::Expired);
+    EXPECT_EQ(expired_cmd.fencing_epoch, std::uint64_t{2});
 
-    // Another client can now acquire with incremented fencing epoch.
+    // Another client can now acquire with further incremented fencing epoch.
     auto acq2 = lease.acquire("teleop_a", "tok_teleop_a", std::chrono::milliseconds{200});
     EXPECT_EQ(acq2.status, LeaseStatus::Acquired);
-    EXPECT_EQ(acq2.fencing_epoch, std::uint64_t{2});
+    EXPECT_EQ(acq2.fencing_epoch, std::uint64_t{3});
 
     // Old client with stale epoch is rejected.
     auto stale = lease.authorize_command("cloud_vla", "tok_vla_secret", acq.fencing_epoch);
     EXPECT_EQ(stale.status, LeaseStatus::DeniedNotHolder);
+
+    // Explicit release also increments fencing epoch so stale epochs can never be reused.
+    auto rel = lease.release("teleop_a", "tok_teleop_a", acq2.fencing_epoch);
+    EXPECT_EQ(rel.status, LeaseStatus::Released);
+    EXPECT_EQ(rel.fencing_epoch, std::uint64_t{4});
+
+    // Re-acquiring yields epoch 5.
+    auto acq3 = lease.acquire("teleop_a", "tok_teleop_a", std::chrono::milliseconds{200});
+    EXPECT_EQ(acq3.status, LeaseStatus::Acquired);
+    EXPECT_EQ(acq3.fencing_epoch, std::uint64_t{5});
 
     auto snap = lease.snapshot();
     EXPECT_TRUE(snap.has_active_holder);
@@ -175,6 +186,68 @@ void test_lease_auth_ttl_and_renewal() {
     EXPECT_EQ(snap.total_expirations, std::uint64_t{1});
     EXPECT_EQ(snap.total_auth_rejections, std::uint64_t{1});
     std::cout << "[PASS] test_lease_auth_ttl_and_renewal\n";
+}
+
+void test_lease_estop_latching_and_clear() {
+    using Clock = std::chrono::steady_clock;
+    auto fake_now = Clock::now();
+    ControlLeaseMutex lease(
+        std::chrono::milliseconds{50},
+        std::chrono::milliseconds{5000},
+        [&fake_now]() { return fake_now; });
+
+    EXPECT_TRUE(lease.register_client("cloud_vla", "tok_vla", ControlPriority::CloudVLA));
+    EXPECT_TRUE(lease.register_client("local_op", "tok_local", ControlPriority::LocalTeleop));
+    EXPECT_TRUE(lease.register_client("estop", "tok_estop", ControlPriority::SafetyEStop));
+
+    auto r_vla = lease.acquire("cloud_vla", "tok_vla", std::chrono::milliseconds{200});
+    EXPECT_EQ(r_vla.status, LeaseStatus::Acquired);
+
+    // SafetyEStop preempts CloudVLA and latches.
+    auto r_estop = lease.acquire("estop", "tok_estop", std::chrono::milliseconds{200});
+    EXPECT_EQ(r_estop.status, LeaseStatus::Preempted);
+    EXPECT_TRUE(r_estop.fencing_epoch > r_vla.fencing_epoch);
+
+    // Advance far past TTL (60 seconds >> 200 ms): SafetyEStop MUST NOT auto-expire.
+    fake_now += std::chrono::milliseconds{60000};
+
+    auto snap = lease.snapshot();
+    EXPECT_TRUE(snap.has_active_holder);
+    EXPECT_TRUE(snap.estop_latched);
+    EXPECT_EQ(snap.active_holder_id, std::string("estop"));
+    EXPECT_EQ(snap.active_priority, ControlPriority::SafetyEStop);
+    EXPECT_EQ(snap.remaining_ttl_ms, std::int64_t{-1});
+    EXPECT_EQ(snap.total_expirations, std::uint64_t{0});
+
+    // Lower-priority clients remain blocked while E-Stop is latched.
+    EXPECT_EQ(lease.acquire("local_op", "tok_local", std::chrono::milliseconds{200}).status,
+              LeaseStatus::DeniedBusy);
+    EXPECT_EQ(lease.authorize_command("cloud_vla", "tok_vla", r_vla.fencing_epoch).status,
+              LeaseStatus::DeniedEStopLatched);
+
+    // Normal release() cannot clear a latched SafetyEStop.
+    EXPECT_EQ(lease.release("estop", "tok_estop", r_estop.fencing_epoch).status,
+              LeaseStatus::DeniedEStopLatched);
+
+    // Non-EStop client cannot call clear_estop().
+    EXPECT_EQ(lease.clear_estop("local_op", "tok_local").status,
+              LeaseStatus::DeniedUnauthorized);
+
+    // Explicit clear_estop() by authenticated SafetyEStop client releases and increments epoch.
+    auto cleared = lease.clear_estop("estop", "tok_estop");
+    EXPECT_EQ(cleared.status, LeaseStatus::Released);
+    EXPECT_EQ(cleared.fencing_epoch, r_estop.fencing_epoch + 1);
+
+    auto snap_after = lease.snapshot();
+    EXPECT_TRUE(!snap_after.has_active_holder);
+    EXPECT_TRUE(!snap_after.estop_latched);
+
+    // Normal operator can acquire again after E-Stop is explicitly cleared.
+    auto r_recover = lease.acquire("local_op", "tok_local", std::chrono::milliseconds{200});
+    EXPECT_EQ(r_recover.status, LeaseStatus::Acquired);
+    EXPECT_EQ(r_recover.fencing_epoch, cleared.fencing_epoch + 1);
+
+    std::cout << "[PASS] test_lease_estop_latching_and_clear\n";
 }
 
 void test_lease_preemption_and_concurrency() {
@@ -200,9 +273,12 @@ void test_lease_preemption_and_concurrency() {
     EXPECT_EQ(r4.status, LeaseStatus::Preempted);
     EXPECT_TRUE(r4.fencing_epoch > r2.fencing_epoch);
 
-    // Release by SafetyEStop.
-    auto rel = lease.release("estop", "t_estop", r4.fencing_epoch);
+    // SafetyEStop is strictly latching: release() is denied; clear_estop() releases it.
+    auto rel_denied = lease.release("estop", "t_estop", r4.fencing_epoch);
+    EXPECT_EQ(rel_denied.status, LeaseStatus::DeniedEStopLatched);
+    auto rel = lease.clear_estop("estop", "t_estop");
     EXPECT_EQ(rel.status, LeaseStatus::Released);
+    EXPECT_TRUE(rel.fencing_epoch > r4.fencing_epoch);
 
     // 8-thread concurrent contention stress test.
     constexpr int kNumThreads = 8;
@@ -323,6 +399,93 @@ void test_pipeline_drop_oldest_backpressure() {
               << m.dropped_stale_frames << ", e2e_p99=" << m.e2e_us.p99_us << " us)\n";
 }
 
+void test_pipeline_lease_authorization_and_estop() {
+    ControlLeaseMutex lease(std::chrono::milliseconds{50}, std::chrono::milliseconds{10000});
+    EXPECT_TRUE(lease.register_client("vla_policy", "tok_vla", ControlPriority::CloudVLA));
+    EXPECT_TRUE(lease.register_client("estop_btn", "tok_estop", ControlPriority::SafetyEStop));
+
+    auto acq = lease.acquire("vla_policy", "tok_vla", std::chrono::milliseconds{5000});
+    EXPECT_EQ(acq.status, LeaseStatus::Acquired);
+
+    PipelineConfig cfg{};
+    cfg.target_fps = 120.0;
+    cfg.pool_size = 8;
+    cfg.input_elements = 512;
+    cfg.backpressure = BackpressurePolicy::DropOldest;
+    cfg.max_frames = 30;
+    cfg.simulated_control_us = 20;
+
+    auto backend = std::make_shared<MockTensorRTBackend>(300, 8);
+
+    // 1. Authorized run: all frames pass control_loop() lease check.
+    {
+        std::atomic<std::uint64_t> cb_count{0};
+        AsyncPipeline pipeline(
+            cfg, backend,
+            [&](const FrameSlot& slot) {
+                if (slot.authorized) {
+                    cb_count.fetch_add(1, std::memory_order_relaxed);
+                }
+            },
+            &lease, LeaseToken{"vla_policy", "tok_vla", acq.fencing_epoch});
+
+        EXPECT_TRUE(pipeline.start());
+        // Exercise concurrent live metrics() + available_free_slots() reads while running.
+        for (int i = 0; i < 10; ++i) {
+            const auto live_m = pipeline.metrics();
+            const auto live_slots = pipeline.available_free_slots();
+            EXPECT_TRUE(live_slots <= cfg.pool_size);
+            (void)live_m;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        pipeline.wait_until_complete();
+
+        const auto m = pipeline.metrics();
+        EXPECT_TRUE(m.controlled_frames > 0);
+        EXPECT_EQ(cb_count.load(), m.controlled_frames);
+        EXPECT_EQ(m.unauthorized_drops, std::uint64_t{0});
+        EXPECT_EQ(pipeline.available_free_slots(), cfg.pool_size);
+    }
+
+    // 2. E-Stop latched: control_loop() rejects every frame, zeroes actuator output,
+    //    never invokes control_cb_, and increments unauthorized_drops_.
+    auto estop_res = lease.acquire("estop_btn", "tok_estop", std::chrono::milliseconds{100});
+    EXPECT_EQ(estop_res.status, LeaseStatus::Preempted);
+
+    {
+        std::atomic<std::uint64_t> cb_count{0};
+        AsyncPipeline pipeline(
+            cfg, backend,
+            [&](const FrameSlot&) { cb_count.fetch_add(1, std::memory_order_relaxed); },
+            &lease, LeaseToken{"vla_policy", "tok_vla", acq.fencing_epoch});
+
+        EXPECT_TRUE(pipeline.start());
+        pipeline.wait_until_complete();
+
+        const auto m = pipeline.metrics();
+        EXPECT_EQ(cb_count.load(), std::uint64_t{0});
+        EXPECT_EQ(m.controlled_frames, std::uint64_t{0});
+        EXPECT_TRUE(m.unauthorized_drops > 0);
+        EXPECT_EQ(pipeline.available_free_slots(), cfg.pool_size);
+    }
+
+    // 3. Concurrent start()/stop() lifecycle safety check (must never std::terminate).
+    {
+        PipelineConfig free_cfg = cfg;
+        free_cfg.max_frames = 0;
+        AsyncPipeline pipeline(free_cfg, backend);
+        EXPECT_TRUE(pipeline.start());
+        std::thread stopper1([&]() { pipeline.stop(); });
+        std::thread stopper2([&]() { pipeline.stop(); });
+        stopper1.join();
+        stopper2.join();
+        EXPECT_TRUE(!pipeline.is_running());
+        EXPECT_EQ(pipeline.available_free_slots(), free_cfg.pool_size);
+    }
+
+    std::cout << "[PASS] test_pipeline_lease_authorization_and_estop\n";
+}
+
 }  // namespace
 
 int main() {
@@ -330,9 +493,11 @@ int main() {
     test_spsc_basic_and_move_only();
     test_spsc_1m_lockfree_integrity();
     test_lease_auth_ttl_and_renewal();
+    test_lease_estop_latching_and_clear();
     test_lease_preemption_and_concurrency();
     test_pipeline_e2e_zero_leak_and_latency();
     test_pipeline_drop_oldest_backpressure();
+    test_pipeline_lease_authorization_and_estop();
 
     if (g_failures == 0) {
         std::cout << "=== ALL TESTS PASSED ===\n";

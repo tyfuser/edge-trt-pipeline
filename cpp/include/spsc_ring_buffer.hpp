@@ -22,7 +22,8 @@ inline constexpr std::size_t kCacheLineSize = 64;
  * Design highlights:
  *  - Zero mutexes, zero syscalls, zero dynamic allocations in the hot path.
  *  - Strict acquire/release memory ordering (no sequential-consistency fences).
- *  - Producer and consumer indices reside on separate 64-byte cache lines to
+ *  - Producer and consumer indices reside on separate cache lines
+ *    (`kCacheLineSize`: 128B on ARM64 / Apple Silicon, 64B on x86_64) to
  *    eliminate false sharing across CPU cores.
  *  - Local cached remote indices avoid cross-core cache-line bouncing on the
  *    common non-full / non-empty path (Disruptor / Rigtorp optimization).
